@@ -1,6 +1,6 @@
 # 03 Linux 监控扫描循环、人数已满处理与概览窗关闭
 
-Status: pending
+Status: done
 Blocked by: 02
 
 ## What to build
@@ -17,13 +17,13 @@ Blocked by: 02
 
 ## 验收项
 
-- [ ] 配置解析：缺 `linux` 段时得到全默认值且 Windows 行为不变；`replay.enabled: true` 但 `group` 为空、`group` 不在 `target_groups`、`max_recordings_per_run: -1`、`end_idle_seconds: 2`、非法 `name_pattern` 各自抛 `ConfigError` 且信息指出字段。
-- [ ] 用假 session/recorder 跑 `run_linux_monitor`：按 `target_groups` 顺序扫描；有直播时只调用一次 `record`；`record` 后调用一次概览窗关闭；`record` 抛异常时循环不退出、关闭仍发生；`max_scans` 生效且间隔用注入的 sleep 计数。
-- [ ] 假 session 模拟「第一个群人数已满、第二个群在直播」：`scan` 返回第二个群，第一个群不抛异常，日志出现跳过原因。
-- [ ] 假 X11/OCR 下，点击横幅后 3 秒内出现带「直播」标记的新窗口 → 返回 `LiveWindow`；10 秒内无新窗口也无「人数已满」→ 返回 `None` 并产生 WARNING。
-- [ ] 假 X11 下 `close_summary_windows` 只对标题匹配的窗口发关闭请求，主窗口和 `xxx.mp4` 播放窗不受影响；关闭失败（`close_window` 返回 False）时返回 0 并 WARNING。
-- [ ] 全部群都识别不到时抛 `AllGroupsUnrecognizedError`；`run_linux_application` 映射为退出码 4，配置错误映射为 2，钉钉窗口不可用映射为 3。
-- [ ] 概览窗默认匹配串以外的标题（如 `钉钉`、`2026-12-10直播答疑.mp4`）不在关闭范围内。
+- [x] 配置解析：缺 `linux` 段时得到全默认值且 Windows 行为不变；`replay.enabled: true` 但 `group` 为空、`group` 不在 `target_groups`、`max_recordings_per_run: -1`、`end_idle_seconds: 2`、非法 `name_pattern` 各自抛 `ConfigError` 且信息指出字段。
+- [x] 用假 session/recorder 跑 `run_linux_monitor`：按 `target_groups` 顺序扫描；有直播时只调用一次 `record`；`record` 后调用一次概览窗关闭；`record` 抛异常时循环不退出、关闭仍发生；`max_scans` 生效且间隔用注入的 sleep 计数。
+- [x] 假 session 模拟「第一个群人数已满、第二个群在直播」：`scan` 返回第二个群，第一个群不抛异常，日志出现跳过原因。
+- [x] 假 X11/OCR 下，点击横幅后 3 秒内出现带「直播」标记的新窗口 → 返回 `LiveWindow`；10 秒内无新窗口也无「人数已满」→ 返回 `None` 并产生 WARNING。
+- [x] 假 X11 下 `close_summary_windows` 只对标题匹配的窗口发关闭请求，主窗口和 `xxx.mp4` 播放窗不受影响；关闭失败（`close_window` 返回 False）时返回 0 并 WARNING。
+- [x] 全部群都识别不到时抛 `AllGroupsUnrecognizedError`；`run_linux_application` 映射为退出码 4，配置错误映射为 2，钉钉窗口不可用映射为 3。
+- [x] 概览窗默认匹配串以外的标题（如 `钉钉`、`2026-12-10直播答疑.mp4`）不在关闭范围内。
 
 ## 不做
 
