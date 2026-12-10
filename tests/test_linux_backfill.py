@@ -192,6 +192,7 @@ class FakeRecorder:
         self.output_dir = output_dir
         self.fail_stems = fail_stems or set()
         self.calls: list[tuple[int, str, str]] = []
+        self.output_paths: list[Path] = []
         self.parts_at_call: list[list[str]] = []
 
     def record(
@@ -201,6 +202,7 @@ class FakeRecorder:
         *,
         stop=None,
         output_stem: str | None = None,
+        output_path: Path | None = None,
     ) -> Path:
         stem = output_stem or group_name
         self.parts_at_call.append(
@@ -210,9 +212,14 @@ class FakeRecorder:
         file_stem = stem.split("_回放_", 1)[-1]
         if file_stem in self.fail_stems:
             raise RuntimeError("ffmpeg 失败")
-        path = self.output_dir / f"{stem}_20260101_000000.mkv"
+        path = (
+            Path(output_path)
+            if output_path is not None
+            else self.output_dir / f"{stem}_20260101_000000.mkv"
+        )
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"video")
+        self.output_paths.append(path)
         return path
 
 
@@ -368,8 +375,12 @@ def test_ctrl_c_keeps_entry_recoverable_without_marking_done(
             *,
             stop=None,
             output_stem: str | None = None,
+            output_path: Path | None = None,
         ) -> Path:
             self.calls.append((window.window_id, group_name, output_stem or group_name))
+            part = Path(output_path).with_suffix(".part.mkv")
+            part.parent.mkdir(parents=True, exist_ok=True)
+            part.write_bytes(b"partial")
             raise KeyboardInterrupt
 
     output_dir = tmp_path / "recordings"
@@ -381,13 +392,30 @@ def test_ctrl_c_keeps_entry_recoverable_without_marking_done(
     with pytest.raises(KeyboardInterrupt):
         backfill.run()
 
-    assert state.status(key) == "recording"
+    entry = state.entry(key)
+    assert entry["status"] == "recording"
+    assert entry["error"] == ""
+    assert entry["part"] and Path(entry["part"]).exists()
     assert state.status(state.key(GROUP, "第二集.mp4")) is None
     assert ui.opened and sorted(ui.closed) == sorted(ui.opened)
 
     recovered = make_state(output_dir)
 
     assert recovered.status(key) == "pending"
+    assert not Path(entry["part"]).exists()
+
+
+def test_state_records_exact_output_and_part_paths(tmp_path: Path) -> None:
+    ui = FakeUi(["第一集.mp4"])
+    backfill, recorder, state = make_backfill(ui, tmp_path)
+
+    backfill.run()
+
+    entry = state.entry(state.key(GROUP, "第一集.mp4"))
+    assert entry["status"] == "done"
+    assert len(recorder.output_paths) == 1
+    assert entry["output"] == str(recorder.output_paths[0])
+    assert entry["part"] == str(recorder.output_paths[0].with_suffix(".part.mkv"))
 
 
 def test_missing_folder_raises_without_clicking_files_or_touching_state(
@@ -435,8 +463,9 @@ def test_leftover_part_file_is_removed_before_recording(tmp_path: Path) -> None:
     backfill, recorder, state = make_backfill(ui, tmp_path)
     key = state.key(GROUP, "第一集.mp4")
     output_dir = tmp_path / "recordings"
-    leftover = output_dir / f"{state.part_prefix(key)}20250101_000000.part.mkv"
+    leftover = output_dir / "群_回放_第一集_20250101_000000.part.mkv"
     leftover.write_bytes(b"partial")
+    state.mark(key, "pending", part=leftover)
 
     backfill.run()
 

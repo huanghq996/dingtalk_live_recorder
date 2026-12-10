@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import x11
+from .recorder import part_path_for, plan_output_path
 from .ui import (
     build_conversation_roi,
     find_anchor_pair,
@@ -380,7 +381,15 @@ class ReplayBackfill:
 
     def _process(self, item: ReplayItem, key: str) -> ReplayResult:
         self._state.clean_partials(key)
-        self._state.mark(key, "recording")
+        stem = Path(item.file_name).stem
+        output_stem = f"{item.group}_回放_{stem}"
+        final_path = plan_output_path(self._output_dir, output_stem)
+        self._state.mark(
+            key,
+            "recording",
+            output=final_path,
+            part=part_path_for(final_path),
+        )
         playback: x11.WindowInfo | None = None
         try:
             playback = self._open_item(item)
@@ -391,12 +400,12 @@ class ReplayBackfill:
                 end_idle_seconds=self._config.end_idle_seconds,
                 monotonic=self._monotonic,
             )
-            stem = Path(item.file_name).stem
             output = self._recorder.record(
                 playback,
                 item.group,
                 stop=detector,
-                output_stem=f"{item.group}_回放_{stem}",
+                output_stem=output_stem,
+                output_path=final_path,
             )
             self._state.mark(key, "done", output=output)
             LOGGER.info("回放补录完成: %s -> %s", item.file_name, output)

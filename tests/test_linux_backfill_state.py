@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from pathlib import Path
 
@@ -80,14 +81,15 @@ def test_recovery_resets_recording_and_missing_done_and_cleans_partials(
     done_output = tmp_path / "已完成_20260101_000000.mkv"
     done_output.write_bytes(b"video")
 
-    state.mark(recording_key, "recording")
+    recording_part = tmp_path / "会中断_20260101_000000.part.mkv"
+    failed_part = tmp_path / "失败过_20260101_000000.part.mkv"
+    unrelated = tmp_path / "其他任务.part.mkv"
+
+    state.mark(recording_key, "recording", part=recording_part)
     state.mark(missing_key, "done", output=tmp_path / "不存在.mkv")
     state.mark(done_key, "done", output=done_output)
-    state.mark(failed_key, "failed", error="中断")
+    state.mark(failed_key, "failed", error="中断", part=failed_part)
 
-    recording_part = tmp_path / f"{state.part_prefix(recording_key)}20260101_000000.part.mkv"
-    failed_part = tmp_path / f"{state.part_prefix(failed_key)}20260101_000000.part.mkv"
-    unrelated = tmp_path / "其他任务.part.mkv"
     for path in (recording_part, failed_part, unrelated):
         path.write_bytes(b"partial")
 
@@ -118,53 +120,122 @@ def test_is_done_requires_readable_output(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("case", "entry_file", "own_names", "foreign_names"),
+    ("case", "recorded", "other_files", "clean_file", "removed_count", "kept", "warns"),
     [
         (
-            "前缀更长的其他条目",
-            "A.mp4",
+            "安全文件名碰撞",
             (
-                "群_回放_A_20261210_120000.part.mkv",
-                "群_回放_A_20261210_120000.part.mkv.ffmpeg.log",
+                ("A?.mp4", "群_回放_A__20261210_120000.part.mkv"),
+                ("A*.mp4", "群_回放_A__20261210_120001.part.mkv"),
             ),
+            (),
+            "A?.mp4",
+            2,
+            (
+                "群_回放_A__20261210_120001.part.mkv",
+                "群_回放_A__20261210_120001.part.mkv.ffmpeg.log",
+            ),
+            False,
+        ),
+        (
+            "前缀更长的其他条目",
+            (("A.mp4", "群_回放_A_20261210_120000.part.mkv"),),
             ("群_回放_A_B_20261210_120000.part.mkv",),
+            "A.mp4",
+            2,
+            ("群_回放_A_B_20261210_120000.part.mkv",),
+            False,
         ),
         (
             "glob 字符不扩展",
-            "A[1].mp4",
-            ("群_回放_A[1]_20261210_120000.part.mkv",),
+            (("A[1].mp4", "群_回放_A[1]_20261210_120000.part.mkv"),),
             ("群_回放_A1_20261210_120000.part.mkv",),
+            "A[1].mp4",
+            2,
+            ("群_回放_A1_20261210_120000.part.mkv",),
+            False,
         ),
         (
-            "缺时间戳的残片保留",
+            "无记录不删",
+            (("B.mp4", None),),
+            ("群_回放_B_20261210_120000.part.mkv",),
             "B.mp4",
-            (),
-            (
-                "群_回放_B_.part.mkv",
-                "群_回放_B_额外_20261210_120000.part.mkv",
-            ),
+            0,
+            ("群_回放_B_20261210_120000.part.mkv",),
+            True,
         ),
     ],
 )
-def test_clean_partials_only_removes_exact_entry_leftovers(
+def test_clean_partials_uses_recorded_paths(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
     case: str,
-    entry_file: str,
-    own_names: tuple[str, ...],
-    foreign_names: tuple[str, ...],
+    recorded: tuple[tuple[str, str | None], ...],
+    other_files: tuple[str, ...],
+    clean_file: str,
+    removed_count: int,
+    kept: tuple[str, ...],
+    warns: bool,
 ) -> None:
     state = make_state(tmp_path)
-    key = state.key("群", entry_file)
-    for name in own_names + foreign_names:
+    for file_name, part_name in recorded:
+        key = state.key("群", file_name)
+        if part_name is None:
+            state.mark(key, "pending")
+            continue
+        part = tmp_path / part_name
+        part.write_bytes(b"partial")
+        (tmp_path / f"{part_name}.ffmpeg.log").write_bytes(b"log")
+        state.mark(key, "pending", part=part)
+    for name in other_files:
         (tmp_path / name).write_bytes(b"partial")
 
-    removed = state.clean_partials(key)
+    with caplog.at_level(logging.WARNING):
+        removed = state.clean_partials(state.key("群", clean_file))
 
-    assert removed == len(own_names), case
-    for name in own_names:
-        assert not (tmp_path / name).exists(), case
-    for name in foreign_names:
+    assert removed == removed_count, case
+    cleaned_part = next(
+        (part for file_name, part in recorded if file_name == clean_file), None
+    )
+    if cleaned_part is not None:
+        assert not (tmp_path / cleaned_part).exists(), case
+        assert not (tmp_path / f"{cleaned_part}.ffmpeg.log").exists(), case
+    for name in kept:
         assert (tmp_path / name).exists(), case
+    if warns:
+        assert any("无法归属" in record.getMessage() for record in caplog.records), case
+
+
+def test_legacy_state_without_part_keeps_unowned_leftovers(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    key = entry_key("群", "A.mp4")
+    (tmp_path / STATE_FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": {
+                    key: {
+                        "status": "recording",
+                        "output": "",
+                        "attempts": 1,
+                        "updated_at": "",
+                        "error": "",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    leftover = tmp_path / "群_回放_A_20261210_120000.part.mkv"
+    leftover.write_bytes(b"partial")
+
+    with caplog.at_level(logging.WARNING):
+        state = make_state(tmp_path)
+
+    assert state.status(key) == "pending"
+    assert leftover.exists()
+    assert any("无法归属" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.parametrize(

@@ -118,7 +118,7 @@ Linux 监控流程：聚焦钉钉主窗口 → 在会话列表里按 `target_gro
 - 补录：`<群名>_回放_<文件名去扩展名>_YYYYMMDD_HHMMSS.mkv`。
 - 文件名中的 `< > : " / \ | ? *` 与首尾空格、点会被替换或去除；空结果回退为「直播」。
 - 启动时先写 `*.part.mkv`，`ffprobe` 校验通过后才去掉 `.part`；校验失败保留 `*.part.mkv` 与 `*.part.mkv.ffmpeg.log` 供排查。
-- 补录状态文件：`<output_dir>/.linux-backfill-state.json`（去重键为 `群名|文件名`）。
+- 补录状态文件：`<output_dir>/.linux-backfill-state.json`（去重键为 `群名|文件名`）；条目在录制前记录本次最终输出与 `.part` 路径，恢复时只清理该条目记录的确切 `.part` 文件及其 `.ffmpeg.log`，旧状态缺该字段时保留无法归属的残片并记 WARNING。
 - 录制参数：H.264（`libx264`/`h264_nvenc`）、1280×720、30 FPS、AAC 128 kbps/48 kHz，音频经 `loudnorm`；配置含义与 Windows 一致。
 
 ### 退出码
@@ -128,6 +128,7 @@ Linux 监控流程：聚焦钉钉主窗口 → 在会话列表里按 `target_gro
 - 单个群「人数已满」「直播窗口超时」「未识别」只影响该轮该群，不退出。
 - 单条补录失败记为 `failed` 后继续下一条；文件面板不可用等整批不可继续的情况返回 `1`。
 - 录制校验失败、概览窗口关闭失败只记 ERROR/WARNING，不改变退出码。
+- 录制中收到 Ctrl+C 时先收尾 ffmpeg 并校验；即使校验失败也保留 `.part.mkv` 与 `.ffmpeg.log`，随后按中断退出 `0`。
 
 ### 常见问题
 

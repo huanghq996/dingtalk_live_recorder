@@ -392,6 +392,30 @@ def test_ctrl_c_finalizes_file_then_propagates_interrupt(
     assert not list(tmp_path.glob("*.ffmpeg.log"))
 
 
+def test_ctrl_c_with_verification_failure_keeps_evidence_and_propagates(
+    tmp_path: Path, window_stub, fake_popen, monkeypatch, caplog
+) -> None:
+    def failing_probe(_: str, path: Path) -> dict:
+        raise RuntimeError("帧率异常: 25/1")
+
+    def stopped_by_ctrl_c() -> bool:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(recorder, "probe_recording", failing_probe)
+    live_recorder = _make_recorder(tmp_path)
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises(KeyboardInterrupt):
+            live_recorder.record(WINDOW, "公司群", stop=stopped_by_ctrl_c)
+
+    process = fake_popen[0]
+    assert process.signals == [signal.SIGINT]
+    assert len(list(tmp_path.glob("*.part.mkv"))) == 1
+    assert len(list(tmp_path.glob("*.part.mkv.ffmpeg.log"))) == 1
+    assert not [path for path in tmp_path.glob("*.mkv") if ".part.mkv" not in path.name]
+    assert "录制校验失败" in caplog.text
+
+
 def test_unexpected_error_still_stops_ffmpeg(tmp_path: Path, window_stub, fake_popen) -> None:
     def failing_stop() -> bool:
         raise RuntimeError("会话层异常")

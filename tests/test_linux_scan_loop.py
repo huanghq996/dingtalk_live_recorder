@@ -739,6 +739,45 @@ def test_run_linux_application_exits_zero_on_ctrl_c(tmp_path: Path) -> None:
     assert session.closed
 
 
+def test_run_linux_application_exits_zero_when_recording_interrupted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = _write_valid_config(tmp_path)
+    closes: list[dict] = []
+    monkeypatch.setattr(
+        linux_app,
+        "close_summary_windows",
+        lambda **kwargs: closes.append(kwargs) or 0,
+    )
+
+    class Session:
+        def __init__(self) -> None:
+            self.window = window(MAIN_ID)
+            self.closed = False
+
+        def scan(self, groups):
+            return live_window()
+
+        def close(self) -> None:
+            self.closed = True
+
+    class InterruptingRecorder:
+        def record(self, target: x11.WindowInfo, group_name: str) -> None:
+            raise KeyboardInterrupt
+
+    session = Session()
+
+    code = linux_app.run_linux_application(
+        path,
+        session_factory=lambda config: session,
+        recorder_factory=lambda *args: InterruptingRecorder(),
+    )
+
+    assert code == 0
+    assert session.closed
+    assert len(closes) == 1
+
+
 def test_linux_entry_module_exposes_main() -> None:
     module = platform_entry.load_entry_module("linux")
 

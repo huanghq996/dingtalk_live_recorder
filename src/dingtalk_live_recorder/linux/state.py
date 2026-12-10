@@ -2,8 +2,8 @@
 
 状态文件 ``<output_dir>/.linux-backfill-state.json``，键为 ``群名|文件名``。
 写入用同目录临时文件 + :func:`os.replace`，读者永远看不到半截 JSON；加载时按
-恢复规则把 ``recording`` 与失效的 ``done`` 回退成 ``pending``，并清理对应条目的
-``*.part.mkv`` 残留。
+恢复规则把 ``recording`` 与失效的 ``done`` 回退成 ``pending``，并清理条目在状态里
+记录的 ``part`` 文件。
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -30,17 +29,11 @@ STATUS_DONE = "done"
 STATUS_FAILED = "failed"
 STATUSES = frozenset({STATUS_PENDING, STATUS_RECORDING, STATUS_DONE, STATUS_FAILED})
 PROBE_TIMEOUT_SECONDS = 30
-PART_SUFFIX_PATTERN = re.compile(r"^\d{8}_\d{6}\.part\.mkv(?:\.ffmpeg\.log)?$")
 
 
 def entry_key(group: str, file_name: str) -> str:
     """去重键：同一回放在不同群视为不同条目。"""
     return f"{group}|{file_name}"
-
-
-def _split_key(key: str) -> tuple[str, str]:
-    group, _, file_name = key.rpartition("|")
-    return group, file_name
 
 
 def _default_probe(path: Path) -> bool:
@@ -140,6 +133,7 @@ class BackfillState:
         status: str,
         output: str | Path | None = None,
         error: str = "",
+        part: str | Path | None = None,
     ) -> None:
         """更新条目并立即落盘；``recording`` 时累加 attempts。"""
         if status not in STATUSES:
@@ -150,6 +144,7 @@ class BackfillState:
                 entry = {
                     "status": STATUS_PENDING,
                     "output": "",
+                    "part": "",
                     "attempts": 0,
                     "updated_at": "",
                     "error": "",
@@ -160,6 +155,8 @@ class BackfillState:
             entry["status"] = status
             if output is not None:
                 entry["output"] = str(output)
+            if part is not None:
+                entry["part"] = str(part)
             entry["error"] = str(error)
             entry["updated_at"] = self._now().isoformat(timespec="seconds")
             self.save()
@@ -213,6 +210,7 @@ class BackfillState:
             self._entries[str(key)] = {
                 "status": str(value.get("status", STATUS_PENDING)),
                 "output": str(value.get("output", "") or ""),
+                "part": str(value.get("part", "") or ""),
                 "attempts": int(value.get("attempts", 0) or 0),
                 "updated_at": str(value.get("updated_at", "") or ""),
                 "error": str(value.get("error", "") or ""),
@@ -235,31 +233,24 @@ class BackfillState:
                     changed = True
         return changed
 
-    def part_prefix(self, key: str) -> str:
-        from .recorder import safe_filename
-
-        group, file_name = _split_key(key)
-        stem = Path(file_name).stem
-        return f"{safe_filename(group)}_回放_{safe_filename(stem)}_"
-
     def clean_partials(self, key: str) -> int:
-        """删除该条目遗留的 ``*.part.mkv`` 与对应 ffmpeg 日志。
+        """删除该条目在 state 中记录的确切 ``.part.mkv`` 与对应 ffmpeg 日志。
 
-        只匹配 ``<前缀><YYYYmmdd_HHMMSS>.part.mkv[.ffmpeg.log]``：前缀更长的
-        其他条目以及含 glob 特殊字符的文件名不会被误删。
+        没有 part 记录的条目（旧状态或未知残片）不删除任何文件，记 WARNING；
+        因此清洗后文件名相同也不会误删其他条目的残片。
         """
-        prefix = self.part_prefix(key)
-        try:
-            candidates = list(self._output_dir.iterdir())
-        except FileNotFoundError:
+        with self._lock:
+            entry = self._entries.get(key)
+            part_text = str((entry or {}).get("part") or "")
+        if entry is None:
             return 0
+        if not part_text:
+            LOGGER.warning("状态条目未记录 part 文件，保留无法归属的残片: key=%s", key)
+            return 0
+        part_path = Path(part_text)
         removed = 0
-        for leftover in candidates:
-            name = leftover.name
-            if not name.startswith(prefix):
-                continue
-            if PART_SUFFIX_PATTERN.match(name[len(prefix):]) is None:
-                continue
+        log_path = part_path.with_name(f"{part_path.name}.ffmpeg.log")
+        for leftover in (part_path, log_path):
             try:
                 leftover.unlink()
             except FileNotFoundError:

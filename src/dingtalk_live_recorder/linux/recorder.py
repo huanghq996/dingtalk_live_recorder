@@ -108,6 +108,23 @@ def safe_filename(value: str) -> str:
     return cleaned or "直播"
 
 
+def plan_output_path(
+    output_dir: Path,
+    output_stem: str,
+    *,
+    now: datetime | None = None,
+) -> Path:
+    """按 ``<清洗后的 stem>_<秒级时间戳>.mkv`` 生成最终输出路径。"""
+    timestamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    return Path(output_dir) / f"{safe_filename(output_stem)}_{timestamp}.mkv"
+
+
+def part_path_for(final_path: Path) -> Path:
+    """同一 stem 的 ``.part.mkv`` 路径。"""
+    final_path = Path(final_path)
+    return final_path.with_name(f"{final_path.stem}.part.mkv")
+
+
 def build_record_command(
     ffmpeg: str,
     window_id: int,
@@ -350,19 +367,23 @@ class LinuxLiveRecorder:
         *,
         stop: Callable[[], bool] | None = None,
         output_stem: str | None = None,
+        output_path: Path | None = None,
     ) -> Path:
         """录制直播间直到停止条件命中；成功返回最终文件，失败保留 ``.part.mkv``。
 
-        ``output_stem`` 覆盖默认的 ``群名`` 前缀（回放补录用），仍会追加时间戳。
+        ``output_stem`` 覆盖默认的 ``群名`` 前缀（回放补录用），仍会追加时间戳；
+        ``output_path`` 直接指定最终文件（回放补录在录制前写入状态用）。
         """
         display = x11.get_display()
         audio_source = self._resolve_audio_source()
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        stem = f"{safe_filename(output_stem or group_name)}_{timestamp}"
-        final_path = self._output_dir / f"{stem}.mkv"
-        part_path = self._output_dir / f"{stem}.part.mkv"
+        if output_path is not None:
+            final_path = Path(output_path)
+        else:
+            final_path = plan_output_path(self._output_dir, output_stem or group_name)
+        part_path = part_path_for(final_path)
         log_path = part_path.with_name(f"{part_path.name}.ffmpeg.log")
         self._output_dir.mkdir(parents=True, exist_ok=True)
+        final_path.parent.mkdir(parents=True, exist_ok=True)
 
         initial_geometry = x11.window_geometry(window.window_id) or (window.width, window.height)
         command = self._build_command(window, display, audio_source, part_path)
@@ -405,6 +426,13 @@ class LinuxLiveRecorder:
         except Exception as error:
             tail = _log_tail(log_path)
             LOGGER.error("录制校验失败，保留 %s: %s", part_path, error)
+            if interrupted:
+                LOGGER.error(
+                    "收到 Ctrl+C 且录制校验失败，保留 %s 与 %s 后退出",
+                    part_path,
+                    log_path,
+                )
+                raise KeyboardInterrupt from error
             raise RecordingVerificationError(
                 f"录制文件校验失败: {error}; ffmpeg 输出: {tail or '无'}"
             ) from error
