@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -55,6 +57,16 @@ PLAYBACK_CLOSE_TIMEOUT_SECONDS = 5.0
 PLAYBACK_CLOSE_POLL_INTERVAL_SECONDS = 0.2
 PLAYBACK_PROGRESS_ROI_HEIGHT = 140
 PLAYBACK_END_GRACE_SECONDS = 120
+PLAYBACK_START_TIMEOUT_SECONDS = 3.0
+PLAYBACK_START_MAX_SECONDS = 5
+PLAYBACK_START_SEEK_ATTEMPTS = 3
+PLAYBACK_START_SEEK_SETTLE_SECONDS = 0.5
+PLAYBACK_PROGRESS_BAR_X_RATIO = 0.015
+PLAYBACK_PROGRESS_BAR_Y_RATIO = 0.927
+PLAYBACK_PROGRESS_BAR_OFFSET_PX = 30
+PLAYBACK_MIN_RECORD_SECONDS = 10.0
+PLAYBACK_MIN_RECORD_RATIO = 0.6
+MEDIA_PROBE_TIMEOUT_SECONDS = 30
 SCROLL_STEP_PIXELS = 480
 SCROLL_SETTLE_SECONDS = 0.6
 MAX_SCROLL_ROUNDS = 50
@@ -100,9 +112,99 @@ def parse_file_date(file_name: str) -> date | None:
         return None
 
 
+@dataclass(frozen=True)
+class PlaybackProgress:
+    """播放器进度：``current`` / ``total`` 秒与 OCR 时间文本包围盒。"""
+
+    current: int
+    total: int
+    box: tuple[int, int, int, int] | None = None
+
+
+def _progress_from_match(
+    match: re.Match[str],
+    box: tuple[int, int, int, int] | None,
+) -> PlaybackProgress:
+    current = int(match.group(1)) * 60 + int(match.group(2))
+    total = int(match.group(3)) * 60 + int(match.group(4))
+    return PlaybackProgress(current, total, box)
+
+
+def read_playback_progress(
+    window: x11.WindowInfo,
+    ocr: Any,
+    x11_module: Any = x11,
+) -> PlaybackProgress | None:
+    """截图播放窗底部并识别 ``当前 / 总时长``；读不出返回 None。"""
+    try:
+        image = x11_module.capture(window)
+    except Exception as error:  # 截图偶发失败按未读处理
+        LOGGER.debug("播放窗口截图失败: %s", error)
+        return None
+    height, width = image.shape[:2]
+    roi = (
+        0,
+        max(0, height - PLAYBACK_PROGRESS_ROI_HEIGHT),
+        width,
+        min(height, PLAYBACK_PROGRESS_ROI_HEIGHT),
+    )
+    try:
+        items = ocr.recognize(image, roi, [PROGRESS_EXPECTED])
+    except Exception as error:  # OCR 失败同样按未读处理
+        LOGGER.debug("播放进度 OCR 失败: %s", error)
+        return None
+    for item in items:
+        match = PROGRESS_PATTERN.search(item.text)
+        if match is not None:
+            return _progress_from_match(match, item.box)
+    text = " ".join(item.text for item in items)
+    match = PROGRESS_PATTERN.search(text)
+    if match is None:
+        return None
+    return _progress_from_match(match, None)
+
+
+def probe_recording_duration(path: Path) -> float | None:
+    """用 ffprobe 读取录制文件时长；失败返回 None（不视为录制失败）。"""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        LOGGER.warning("未找到 ffprobe，无法读取录制时长: %s", path)
+        return None
+    try:
+        result = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=MEDIA_PROBE_TIMEOUT_SECONDS,
+            check=True,
+        )
+    except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        LOGGER.warning("读取录制时长失败: %s: %s", path, error)
+        return None
+    try:
+        return float(result.stdout.strip())
+    except ValueError:
+        LOGGER.warning("ffprobe 未返回有效时长: %s: %r", path, result.stdout)
+        return None
+
+
 @dataclass
 class PlaybackEndDetector:
-    """按播放器 ``当前 / 总时长`` 判定回放结束；读不出时只按 idle 判定。"""
+    """按 ``当前 / 总时长`` 判定回放结束。
+
+    只有读到有效总时长、观察到播放推进后才能判定结束；``当前`` 达到总时长时
+    还要求它不小于总时长的 50%，避免把播放器刚打开时的 ``00:00 / 00:00`` 或
+    元数据加载前的噪声当成结束。idle 兜底只在观察到 ``当前 > 0`` 后生效。
+    """
 
     window: x11.WindowInfo
     ocr: Any
@@ -110,12 +212,15 @@ class PlaybackEndDetector:
     end_idle_seconds: int = 10
     capture_interval: float = 2.0
     total_grace_seconds: int = PLAYBACK_END_GRACE_SECONDS
+    known_total: int | None = None
     monotonic: Callable[[], float] = time.monotonic
     _started: float = field(init=False, default=0.0)
     _next_scan: float = field(init=False, default=0.0)
     _last_text: str | None = field(init=False, default=None)
     _last_change: float = field(init=False, default=0.0)
     _total_seconds: int | None = field(init=False, default=None)
+    _seen_positive: bool = field(init=False, default=False)
+    _seen_progress: bool = field(init=False, default=False)
     _warned_unreadable: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
@@ -123,6 +228,8 @@ class PlaybackEndDetector:
         self._started = now
         self._next_scan = now
         self._last_change = now
+        if self.known_total is not None and self.known_total > 0:
+            self._total_seconds = self.known_total
 
     @property
     def total_seconds(self) -> int | None:
@@ -140,8 +247,10 @@ class PlaybackEndDetector:
             return False
         self._next_scan = now + self.capture_interval
 
-        progress = self._read_progress()
+        progress = read_playback_progress(self.window, self.ocr, self.x11_module)
         if progress is None:
+            if not self._seen_positive:
+                return False
             if not self._warned_unreadable:
                 self._warned_unreadable = True
                 LOGGER.warning(
@@ -151,11 +260,21 @@ class PlaybackEndDetector:
                 )
             return now - self._last_change >= self.end_idle_seconds
 
-        current, total = progress
-        text = f"{current}/{total}"
-        if total > 0 and self._total_seconds is None:
+        current, total = progress.current, progress.total
+        if total <= 0:
+            return False
+        if self._total_seconds is None or total > self._total_seconds:
             self._total_seconds = total
-        if current >= total:
+        if current > 0:
+            self._seen_positive = True
+        if 0 < current < total:
+            self._seen_progress = True
+        text = f"{current}/{total}"
+        if not self._seen_progress:
+            self._last_text = text
+            return False
+        known_total = self._total_seconds or total
+        if current >= total and current * 2 >= known_total:
             LOGGER.info("播放进度到达总时长，停止录制: %s", text)
             return True
         if text != self._last_text:
@@ -169,32 +288,6 @@ class PlaybackEndDetector:
             )
             return True
         return False
-
-    def _read_progress(self) -> tuple[int, int] | None:
-        try:
-            image = self.x11_module.capture(self.window)
-        except Exception as error:  # 截图偶发失败按未读处理
-            LOGGER.debug("播放窗口截图失败: %s", error)
-            return None
-        height, width = image.shape[:2]
-        roi = (
-            0,
-            max(0, height - PLAYBACK_PROGRESS_ROI_HEIGHT),
-            width,
-            min(height, PLAYBACK_PROGRESS_ROI_HEIGHT),
-        )
-        try:
-            items = self.ocr.recognize(image, roi, [PROGRESS_EXPECTED])
-        except Exception as error:  # OCR 失败同样降级为 idle 判定
-            LOGGER.debug("播放进度 OCR 失败: %s", error)
-            return None
-        text = " ".join(item.text for item in items)
-        match = PROGRESS_PATTERN.search(text)
-        if match is None:
-            return None
-        current = int(match.group(1)) * 60 + int(match.group(2))
-        total = int(match.group(3)) * 60 + int(match.group(4))
-        return current, total
 
 
 class ReplayBackfill:
@@ -215,6 +308,7 @@ class ReplayBackfill:
         today: Callable[[], date] = date.today,
         playback_timeout: float = PLAYBACK_WINDOW_TIMEOUT_SECONDS,
         poll_interval: float = PLAYBACK_WINDOW_POLL_INTERVAL_SECONDS,
+        probe_duration: Callable[[Path], float | None] | None = None,
     ) -> None:
         self._session = session
         self._window: x11.WindowInfo = session.window
@@ -231,6 +325,7 @@ class ReplayBackfill:
         self._today = today
         self._playback_timeout = playback_timeout
         self._poll_interval = poll_interval
+        self._probe_media_duration = probe_duration or probe_recording_duration
         self._pattern = (
             re.compile(config.name_pattern) if config.name_pattern else None
         )
@@ -566,11 +661,13 @@ class ReplayBackfill:
         playback: x11.WindowInfo | None = None
         try:
             playback = self._open_item(item)
+            total_seconds = self._ensure_playback_start(playback)
             detector = PlaybackEndDetector(
                 playback,
                 self._ocr,
                 x11_module=self._x11,
                 end_idle_seconds=self._config.end_idle_seconds,
+                known_total=total_seconds,
                 monotonic=self._monotonic,
             )
             output = self._recorder.record(
@@ -580,6 +677,7 @@ class ReplayBackfill:
                 output_stem=output_stem,
                 output_path=final_path,
             )
+            self._check_recorded_duration(output, total_seconds)
             self._state.mark(key, "done", output=output)
             LOGGER.info("回放补录完成: %s -> %s", item.file_name, output)
             return ReplayResult(item.group, item.file_name, RESULT_DONE, output=output)
@@ -598,6 +696,95 @@ class ReplayBackfill:
                 and playback.window_id not in self._reused_playback
             ):
                 self._close_playback(playback)
+
+    def _ensure_playback_start(self, playback: x11.WindowInfo) -> int:
+        """确认回放从开头附近播放，必要时点击进度条左端；失败抛错。"""
+        progress: PlaybackProgress | None = None
+        for attempt in range(PLAYBACK_START_SEEK_ATTEMPTS + 1):
+            progress = self._wait_for_playback_progress(playback)
+            if (
+                progress is not None
+                and progress.total > 0
+                and progress.current <= PLAYBACK_START_MAX_SECONDS
+            ):
+                LOGGER.info(
+                    "回放起始位置确认: %d/%d 秒: %s",
+                    progress.current,
+                    progress.total,
+                    playback.title,
+                )
+                return progress.total
+            if progress is None or progress.total <= 0:
+                LOGGER.warning(
+                    "%s 秒内未读到有效总时长: %s",
+                    PLAYBACK_START_TIMEOUT_SECONDS,
+                    playback.title,
+                )
+            else:
+                LOGGER.warning(
+                    "回放未从开头播放(%d/%d 秒)，点击进度条左端: %s",
+                    progress.current,
+                    progress.total,
+                    playback.title,
+                )
+            if attempt >= PLAYBACK_START_SEEK_ATTEMPTS:
+                break
+            self._seek_playback_start(playback, progress)
+        raise BackfillError("无法确认回放起始位置")
+
+    def _wait_for_playback_progress(
+        self,
+        playback: x11.WindowInfo,
+    ) -> PlaybackProgress | None:
+        deadline = self._monotonic() + PLAYBACK_START_TIMEOUT_SECONDS
+        last: PlaybackProgress | None = None
+        while True:
+            progress = read_playback_progress(playback, self._ocr, self._x11)
+            if progress is not None and progress.total > 0:
+                return progress
+            if progress is not None:
+                last = progress
+            if self._monotonic() >= deadline:
+                return last
+            self._sleep(self._poll_interval)
+
+    def _seek_playback_start(
+        self,
+        playback: x11.WindowInfo,
+        progress: PlaybackProgress | None,
+    ) -> None:
+        x = round(playback.width * PLAYBACK_PROGRESS_BAR_X_RATIO)
+        if progress is not None and progress.box is not None:
+            y = progress.box[1] - PLAYBACK_PROGRESS_BAR_OFFSET_PX
+        else:
+            y = round(playback.height * PLAYBACK_PROGRESS_BAR_Y_RATIO)
+        x = min(max(x, 0), max(0, playback.width - 1))
+        y = min(max(y, 0), max(0, playback.height - 1))
+        LOGGER.info("点击进度条左端回到开头: (%d, %d)", x, y)
+        self._x11.click(playback, x, y)
+        self._sleep(PLAYBACK_START_SEEK_SETTLE_SECONDS)
+
+    def _check_recorded_duration(
+        self,
+        output: Path,
+        total_seconds: int | None,
+    ) -> None:
+        if total_seconds is None:
+            LOGGER.warning("未能读取回放总时长，跳过录制时长完整性校验: %s", output)
+            return
+        duration = self._probe_media_duration(output)
+        if duration is None:
+            LOGGER.warning("无法读取录制文件时长，跳过完整性校验: %s", output)
+            return
+        minimum = max(
+            PLAYBACK_MIN_RECORD_SECONDS,
+            total_seconds * PLAYBACK_MIN_RECORD_RATIO,
+        )
+        if duration < minimum:
+            raise BackfillError(
+                f"录制时长不足: {duration:.1f}s < {minimum:.1f}s"
+                f"（回放总时长 {total_seconds}s）"
+            )
 
     def _open_item(self, item: ReplayItem) -> x11.WindowInfo:
         for window in self._list_windows():

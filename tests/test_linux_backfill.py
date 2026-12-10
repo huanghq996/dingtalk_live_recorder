@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
@@ -80,6 +81,7 @@ class FakeUi:
         page_size: int = 3,
         icon_clickable: bool = True,
         tabs_present: bool = True,
+        progress_texts: list[str | None] | None = None,
     ) -> None:
         self.window = x11.WindowInfo(MAIN_ID, MAIN_TITLE, 0, 0, 1022, 640, True)
         self.root_files = list(files)
@@ -93,6 +95,12 @@ class FakeUi:
         self.folder_present = True
         self.icon_clickable = icon_clickable
         self.tabs_present = tabs_present
+        self.progress_texts = (
+            list(progress_texts)
+            if progress_texts is not None
+            else ["00:01 / 30:08"]
+        )
+        self._progress_calls: dict[int, int] = {}
         self.drawer: x11.WindowInfo | None = None
         self.windows: dict[int, x11.WindowInfo] = {MAIN_ID: self.window}
         self.images: dict[int, np.ndarray] = {MAIN_ID: blank_image()}
@@ -159,13 +167,21 @@ class FakeUi:
         roi: tuple[int, int, int, int],
         expected: list[str],
     ) -> list[OcrItem]:
-        if image is self.images.get(MAIN_ID):
+        window_id = next(
+            (
+                candidate
+                for candidate, stored in self.images.items()
+                if stored is image
+            ),
+            None,
+        )
+        if window_id == MAIN_ID:
             if not expected:
                 return [ANCHOR]
             if expected == [re.escape(self.group)]:
                 return [OcrItem(self.group, GROUP_BOX)] if self.group_present else []
             return []
-        if self.drawer is not None and image is self.images.get(self.drawer.window_id):
+        if self.drawer is not None and window_id == self.drawer.window_id:
             items = self._drawer_items()
             if not expected:
                 return items
@@ -177,7 +193,15 @@ class FakeUi:
                     for pattern in expected
                 )
             ]
+        if window_id is not None and expected == [PROGRESS_EXPECTED]:
+            return self._playback_progress(window_id)
         return []
+
+    def _playback_progress(self, window_id: int) -> list[OcrItem]:
+        index = self._progress_calls.get(window_id, 0)
+        self._progress_calls[window_id] = index + 1
+        text = self.progress_texts[min(index, len(self.progress_texts) - 1)]
+        return [OcrItem(text, (18, 920, 250, 30))] if text else []
 
     # -- 抽屉与文件状态 -----------------------------------------------------
 
@@ -317,6 +341,37 @@ class FakeRecorder:
         return path
 
 
+class DetectorDrivenRecorder(FakeRecorder):
+    """像真实录制器一样轮询 stop 检测器，再写出产物。"""
+
+    def __init__(self, output_dir: Path, clock: FakeClock) -> None:
+        super().__init__(output_dir)
+        self.clock = clock
+
+    def record(
+        self,
+        window: x11.WindowInfo,
+        group_name: str,
+        *,
+        stop=None,
+        output_stem: str | None = None,
+        output_path: Path | None = None,
+    ) -> Path:
+        for _ in range(1000):
+            if stop is None or stop():
+                break
+            self.clock.sleep(2.0)
+        else:
+            raise RuntimeError("结束检测器未停止")
+        return super().record(
+            window,
+            group_name,
+            stop=stop,
+            output_stem=output_stem,
+            output_path=output_path,
+        )
+
+
 def make_state(output_dir: Path) -> BackfillState:
     return BackfillState(output_dir, probe=lambda path: path.is_file())
 
@@ -330,6 +385,8 @@ def make_backfill(
     days: int = 0,
     recorder: FakeRecorder | None = None,
     state: BackfillState | None = None,
+    probe_duration: Callable[[Path], float | None] | None = None,
+    clock: FakeClock | None = None,
 ) -> tuple[ReplayBackfill, FakeRecorder, BackfillState]:
     output_dir = tmp_path / "recordings"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -344,7 +401,7 @@ def make_backfill(
     )
     recorder = recorder or FakeRecorder(output_dir)
     state = state or make_state(output_dir)
-    clock = FakeClock()
+    clock = clock or FakeClock()
     backfill = ReplayBackfill(
         FakeSession(ui),
         recorder,
@@ -358,6 +415,7 @@ def make_backfill(
         today=lambda: TODAY,
         playback_timeout=5.0,
         poll_interval=0.5,
+        probe_duration=probe_duration or (lambda _path: None),
     )
     return backfill, recorder, state
 
@@ -764,6 +822,129 @@ def test_reuses_matching_playback_window_without_closing_it(
     assert state.status(state.key(GROUP, "第一集.mp4")) == "done"
 
 
+# -- 回放起始位置与完整性护栏 -----------------------------------------------
+
+
+def test_playback_seeks_to_start_when_initial_position_at_end(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(
+        ["第一集.mp4"],
+        progress_texts=["00:00 / 00:00", "30:08 / 30:08", "00:01 / 30:08"],
+    )
+    backfill, recorder, state = make_backfill(ui, tmp_path)
+
+    results = backfill.run()
+
+    assert [item.status for item in results] == ["done"]
+    assert len(recorder.calls) == 1
+    assert ui.clicks[-1] == (ui.opened[0], 20, 890)
+    assert state.status(state.key(GROUP, "第一集.mp4")) == "done"
+
+
+def test_playback_seek_retries_three_times_then_fails(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(
+        ["第一集.mp4"],
+        progress_texts=["00:00 / 00:00", "30:08 / 30:08"],
+    )
+    backfill, recorder, state = make_backfill(ui, tmp_path)
+    key = state.key(GROUP, "第一集.mp4")
+
+    results = backfill.run()
+
+    assert [item.status for item in results] == ["failed"]
+    assert "无法确认回放起始位置" in results[0].error
+    assert recorder.calls == []
+    playback_clicks = [click for click in ui.clicks if click[0] == ui.opened[0]]
+    assert playback_clicks == [(ui.opened[0], 20, 890)] * 3
+    entry = state.entry(key)
+    assert entry["status"] == "failed"
+    assert "无法确认回放起始位置" in entry["error"]
+    assert not state.is_done(key)
+
+
+def test_playback_start_waits_for_total_then_confirms_without_seek(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(
+        ["第一集.mp4"],
+        progress_texts=[None, "00:00 / 00:00", "00:01 / 30:08"],
+    )
+    backfill, recorder, state = make_backfill(ui, tmp_path)
+
+    results = backfill.run()
+
+    assert [item.status for item in results] == ["done"]
+    assert len(recorder.calls) == 1
+    assert not [click for click in ui.clicks if click[0] == ui.opened[0]]
+    assert state.status(state.key(GROUP, "第一集.mp4")) == "done"
+
+
+def test_short_recording_is_marked_failed_and_file_kept(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(["第一集.mp4"])
+    backfill, recorder, state = make_backfill(
+        ui,
+        tmp_path,
+        probe_duration=lambda _path: 0.6,
+    )
+    key = state.key(GROUP, "第一集.mp4")
+
+    results = backfill.run()
+
+    assert [item.status for item in results] == ["failed"]
+    assert "录制时长不足" in results[0].error
+    entry = state.entry(key)
+    assert entry["status"] == "failed"
+    assert "录制时长不足" in entry["error"]
+    assert Path(entry["output"]).exists()
+    assert not state.is_done(key)
+
+
+def test_recording_duration_at_least_sixty_percent_is_done(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(["第一集.mp4"], progress_texts=["00:01 / 00:20"])
+    backfill, recorder, state = make_backfill(
+        ui,
+        tmp_path,
+        probe_duration=lambda _path: 13.0,
+    )
+    key = state.key(GROUP, "第一集.mp4")
+
+    results = backfill.run()
+
+    assert [item.status for item in results] == ["done"]
+    assert len(recorder.calls) == 1
+    assert state.status(key) == "done"
+
+
+def test_normal_progress_to_total_marks_done(tmp_path: Path) -> None:
+    ui = FakeUi(
+        ["第一集.mp4"],
+        progress_texts=["00:01 / 00:20", "00:05 / 00:20", "00:20 / 00:20"],
+    )
+    clock = FakeClock()
+    recorder = DetectorDrivenRecorder(tmp_path / "recordings", clock)
+    backfill, _recorder, state = make_backfill(
+        ui,
+        tmp_path,
+        recorder=recorder,
+        clock=clock,
+        probe_duration=lambda _path: 20.0,
+    )
+    key = state.key(GROUP, "第一集.mp4")
+
+    results = backfill.run()
+
+    assert [item.status for item in results] == ["done"]
+    assert state.status(key) == "done"
+    assert state.is_done(key)
+
+
 # -- 播放结束判定 -----------------------------------------------------------
 
 
@@ -813,6 +994,33 @@ def make_detector(ocr: ProgressOcr, clock: TickingClock, **kwargs) -> PlaybackEn
     )
 
 
+def test_zero_total_then_progress_does_not_stop() -> None:
+    # 播放器刚打开时 00:00 / 00:00，元数据加载后才给出总时长。
+    ocr = ProgressOcr(["00:00 / 00:00", "00:00 / 00:00", "00:01 / 30:08"])
+    clock = TickingClock()
+    detector = make_detector(ocr, clock, end_idle_seconds=10)
+
+    assert [detector(), detector(), detector()] == [False, False, False]
+
+
+def test_end_looking_progress_before_observed_playback_does_not_stop() -> None:
+    # 播放器停在结尾、但从未观察到正常的播放推进时不立即判结束。
+    ocr = ProgressOcr(["00:00 / 30:08", "30:08 / 30:08", "30:08 / 30:08"])
+    clock = TickingClock()
+    detector = make_detector(ocr, clock, end_idle_seconds=10)
+
+    assert [detector(), detector(), detector()] == [False, False, False]
+
+
+def test_end_requires_current_at_least_half_of_known_total() -> None:
+    # 总时长读成 30:00 后，后续噪声把总时长读成 00:05 时不能立即结束。
+    ocr = ProgressOcr(["00:20 / 30:00", "00:05 / 00:05"])
+    clock = TickingClock()
+    detector = make_detector(ocr, clock, end_idle_seconds=10)
+
+    assert [detector(), detector()] == [False, False]
+
+
 def test_progress_stops_when_current_reaches_total() -> None:
     ocr = ProgressOcr(
         ["00:10 / 00:30", "00:20 / 00:30", "00:30 / 00:30", "00:30 / 00:30"]
@@ -840,17 +1048,27 @@ def test_unreadable_progress_stops_on_idle_and_warns(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.WARNING)
-    ocr = ProgressOcr([None])
+    ocr = ProgressOcr(["00:05 / 00:30", None])
     clock = TickingClock()
     detector = make_detector(ocr, clock, end_idle_seconds=10)
 
-    results = [detector() for _ in range(10)]
+    results = [detector() for _ in range(11)]
 
     assert results[-1] is True
+    assert results[:-1] == [False] * 10
     warnings = [
         record for record in caplog.records if "仅按" in record.getMessage()
     ]
     assert len(warnings) == 1
+
+
+def test_unreadable_progress_never_stops_before_positive_progress() -> None:
+    ocr = ProgressOcr([None])
+    clock = TickingClock()
+    detector = make_detector(ocr, clock, end_idle_seconds=3)
+
+    assert [detector() for _ in range(20)] == [False] * 20
+    assert ocr.calls == 20
 
 
 def test_hard_timeout_stops_even_when_progress_changes() -> None:
