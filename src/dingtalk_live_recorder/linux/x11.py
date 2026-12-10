@@ -121,6 +121,11 @@ def set_display(display: str | None) -> None:
     _display_override = display or None
 
 
+def get_display() -> str:
+    """当前使用的 DISPLAY（考虑 :func:`set_display` 覆盖与环境变量）。"""
+    return _resolved_display()
+
+
 def set_backend(backend: WindowBackend | None) -> None:
     """注入假后端（测试用）；传 None 恢复为惰性建立的真实连接。"""
     global _backend_instance

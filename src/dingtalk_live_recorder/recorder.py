@@ -19,17 +19,20 @@ from maa.tasker import Tasker
 from maa.toolkit import Toolkit
 
 from .dingtalk import ASSET_ROOT, create_controller, normalize_text, recognize_ocr, screencap
+from .encoding import (
+    AUTO_VIDEO_ENCODER,
+    NVIDIA_VIDEO_CODEC,
+    SOFTWARE_VIDEO_CODEC,
+    VIDEO_ENCODER_PROBE_TIMEOUT_SECONDS,
+    probe_nvidia_video_encoder,
+    video_codec_args,
+)
+from .encoding import select_video_codec as _select_video_codec
 
 LOGGER = logging.getLogger(__name__)
 WINDOW_WIDTH = 1280
 WINDOW_HEIGHT = 720
 FRAME_RATE = 30
-SOFTWARE_VIDEO_CODEC = "libx264"
-NVIDIA_VIDEO_CODEC = "h264_nvenc"
-AUTO_VIDEO_ENCODER = "auto"
-VIDEO_CRF = 24
-NVIDIA_VIDEO_CQ = 24
-VIDEO_ENCODER_PROBE_TIMEOUT_SECONDS = 10
 AUDIO_CODEC = "aac"
 AUDIO_BITRATE = "128k"
 AUDIO_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=async=1:first_pts=0"
@@ -86,79 +89,10 @@ def require_program(name: str) -> str:
         raise FileNotFoundError(f"未找到 {name}，请先安装 FFmpeg 并加入 PATH")
     return path
 
-def probe_nvidia_video_encoder(ffmpeg: str) -> str | None:
-    try:
-        result = subprocess.run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=16x16:r=1:d=0.1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                NVIDIA_VIDEO_CODEC,
-                "-f",
-                "null",
-                "-",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=VIDEO_ENCODER_PROBE_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except OSError as error:
-        return str(error)
-    except subprocess.TimeoutExpired:
-        return f"编码器检测超过 {VIDEO_ENCODER_PROBE_TIMEOUT_SECONDS} 秒"
-
-    if result.returncode == 0:
-        return None
-    return result.stderr.strip().replace("\n", " | ") or f"退出码: {result.returncode}"
-
 
 def select_video_codec(ffmpeg: str, video_encoder: str) -> str:
-    if video_encoder == SOFTWARE_VIDEO_CODEC:
-        return SOFTWARE_VIDEO_CODEC
-    if video_encoder not in {AUTO_VIDEO_ENCODER, NVIDIA_VIDEO_CODEC}:
-        raise ValueError(f"不支持的视频编码器: {video_encoder}")
-
-    unavailable_reason = probe_nvidia_video_encoder(ffmpeg)
-    if unavailable_reason is None:
-        LOGGER.info("使用 NVIDIA GPU 视频编码器: %s", NVIDIA_VIDEO_CODEC)
-        return NVIDIA_VIDEO_CODEC
-    if video_encoder == AUTO_VIDEO_ENCODER:
-        LOGGER.warning(
-            "NVIDIA GPU 视频编码器不可用，回退到 %s: %s",
-            SOFTWARE_VIDEO_CODEC,
-            unavailable_reason,
-        )
-        return SOFTWARE_VIDEO_CODEC
-    raise RuntimeError(f"NVIDIA GPU 视频编码器不可用: {unavailable_reason}")
-
-
-def video_codec_args(video_codec: str) -> list[str]:
-    if video_codec == SOFTWARE_VIDEO_CODEC:
-        return ["-preset", "fast", "-crf", str(VIDEO_CRF)]
-    if video_codec == NVIDIA_VIDEO_CODEC:
-        return [
-            "-preset",
-            "p5",
-            "-tune",
-            "hq",
-            "-rc",
-            "vbr",
-            "-cq",
-            str(NVIDIA_VIDEO_CQ),
-            "-b:v",
-            "0",
-        ]
-    raise ValueError(f"不支持的视频编码器: {video_codec}")
+    """保留本模块同名入口：测试可替换此处的 ``probe_nvidia_video_encoder``。"""
+    return _select_video_codec(ffmpeg, video_encoder, probe_nvidia_video_encoder)
 
 
 def prepare_window(hwnd: int) -> WindowState:
