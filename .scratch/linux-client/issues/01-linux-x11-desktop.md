@@ -1,6 +1,6 @@
 # 01 Linux X11 桌面控制层（窗口/截图/点击/滚动/关闭）
 
-Status: pending
+Status: done
 Blocked by: 无
 
 ## What to build
@@ -16,13 +16,13 @@ Blocked by: 无
 
 ## 验收项
 
-- [ ] `list_dingtalk_windows()` 与 `find_main_window()` 在假 X 后端（注入的窗口列表）上按标题、WM_CLASS、mapped、空标题过滤，返回 `WindowInfo` 字段完整；找不到时抛 `WindowNotFound` 且异常文本包含候选标题。
-- [ ] 假后端下 `click(window, x, y)` 换算的绝对坐标等于 `window.x + x, window.y + y`；传入窗口外坐标抛 `ValueError`。
-- [ ] `close_window()` 对支持 `WM_PROTOCOLS/WM_DELETE_WINDOW` 的窗口发出一条 `ClientMessage`；不支持时返回 `False` 且不抛异常。
-- [ ] `capture()` 生成的 ffmpeg 参数包含 `-f x11grab`、`-window_id 0x<窗口 id>` 与 `-frames:v 1`；ffmpeg 返回非 0 时抛 `WindowCaptureError` 并带上 stderr 摘要（用假进程测试）。
-- [ ] `linux` 配置缺省时 `import dingtalk_live_recorder.linux.x11` 在无 DISPLAY 环境不报错（导入期不建立 X 连接）。
-- [ ] `python -m dingtalk_live_recorder --help` 在 Linux 与 Windows 分派到对应入口（测试用 monkeypatch `sys.platform` 验证 `platform_entry.main()` 选择正确模块）；Windows 入口行为不变。
-- [ ] 本 issue 新增测试全部通过，且现有 Windows 测试在 Linux 上被正确跳过（`sys.platform != win32`）而不是收集期报错。
+- [x] `list_dingtalk_windows()` 与 `find_main_window()` 在假 X 后端（注入的窗口列表）上按标题、WM_CLASS、mapped、空标题过滤，返回 `WindowInfo` 字段完整；找不到时抛 `WindowNotFound` 且异常文本包含候选标题。
+- [x] 假后端下 `click(window, x, y)` 换算的绝对坐标等于 `window.x + x, window.y + y`；传入窗口外坐标抛 `ValueError`。
+- [x] `close_window()` 对支持 `WM_PROTOCOLS/WM_DELETE_WINDOW` 的窗口发出一条 `ClientMessage`；不支持时返回 `False` 且不抛异常。
+- [x] `capture()` 生成的 ffmpeg 参数包含 `-f x11grab`、`-window_id 0x<窗口 id>` 与 `-frames:v 1`；ffmpeg 返回非 0 时抛 `WindowCaptureError` 并带上 stderr 摘要（用假进程测试）。
+- [x] `linux` 配置缺省时 `import dingtalk_live_recorder.linux.x11` 在无 DISPLAY 环境不报错（导入期不建立 X 连接）。
+- [x] `python -m dingtalk_live_recorder --help` 在 Linux 与 Windows 分派到对应入口（测试用 monkeypatch `sys.platform` 验证 `platform_entry.main()` 选择正确模块）；Windows 入口行为不变。
+- [x] 本 issue 新增测试全部通过，且现有 Windows 测试在 Linux 上被正确跳过（`sys.platform != win32`）而不是收集期报错。
 
 ## 不做
 

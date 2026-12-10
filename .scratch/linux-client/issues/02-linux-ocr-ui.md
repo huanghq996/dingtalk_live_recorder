@@ -1,6 +1,6 @@
 # 02 Linux OCR 适配与界面判定
 
-Status: pending
+Status: done
 Blocked by: 01
 
 ## What to build
@@ -17,14 +17,14 @@ Blocked by: 01
 
 ## 验收项
 
-- [ ] 用 PIL + 本机 CJK 字体在内存渲染的测试图（不提交真实截图）上，`LinuxOcr.recognize` 能识别出 `未读 1`、`正在直播`、`直播已结束`、`人数已满` 这几类文字，返回的 `OcrItem.box` 落在渲染位置附近（±8px）。
-- [ ] 只有「未读」没有「消息」的图，`find_anchor_pair`/`build_conversation_roi` 能给出覆盖群列表的 ROI；两者都没有时抛 `ConversationListNotFoundError`。
-- [ ] `find_live_banner` 对「正在直播」返回最上候选，对「直播已结束」返回 `None`；`find_end_marker` 认「直播 已 结束」（带空格）并返回其 box。
-- [ ] `find_room_full` 认「直播间人数已满」「人数已满，请稍后再试」，对普通文案返回 `None`。
-- [ ] `find_target` 用前缀匹配并在多个候选里取最右（多列布局）候选；群名不存在返回 `None`。
-- [ ] `build_banner_roi` 在会话 ROI 右侧越界时抛错，正常输入返回的 ROI 不超出图像边界。
-- [ ] OCR 无法初始化（缺模型/加载失败）时抛 `OcrInitializationError`，`close()` 幂等。
-- [ ] 新增测试在无 DISPLAY 的机器上全部通过（只依赖 PIL 渲染与假图像，不建立 X 连接）。
+- [x] 用 PIL + 本机 CJK 字体在内存渲染的测试图（不提交真实截图）上，`LinuxOcr.recognize` 能识别出 `未读 1`、`正在直播`、`直播已结束`、`人数已满` 这几类文字，返回的 `OcrItem.box` 落在渲染位置附近（±8px）。
+- [x] 只有「未读」没有「消息」的图，`find_anchor_pair`/`build_conversation_roi` 能给出覆盖群列表的 ROI；两者都没有时抛 `ConversationListNotFoundError`。
+- [x] `find_live_banner` 对「正在直播」返回最上候选，对「直播已结束」返回 `None`；`find_end_marker` 认「直播 已 结束」（带空格）并返回其 box。
+- [x] `find_room_full` 认「直播间人数已满」「人数已满，请稍后再试」，对普通文案返回 `None`。
+- [x] `find_target` 用前缀匹配并在多个候选里取最右（多列布局）候选；群名不存在返回 `None`。
+- [x] `build_banner_roi` 在会话 ROI 右侧越界时抛错，正常输入返回的 ROI 不超出图像边界。
+- [x] OCR 无法初始化（缺模型/加载失败）时抛 `OcrInitializationError`，`close()` 幂等。
+- [x] 新增测试在无 DISPLAY 的机器上全部通过（只依赖 PIL 渲染与假图像，不建立 X 连接）。
 
 ## 不做
 

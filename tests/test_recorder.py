@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import sys
 from subprocess import CompletedProcess
 
 import pytest
+
+if sys.platform != "win32":
+    pytest.skip("Windows 录制管线测试，非 win32 平台跳过", allow_module_level=True)
 
 from dingtalk_live_recorder import recorder
 

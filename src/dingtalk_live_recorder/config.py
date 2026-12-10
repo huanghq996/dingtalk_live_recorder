@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +13,31 @@ DEFAULT_LOG_RETENTION_DAYS = 30
 DEFAULT_VIDEO_ENCODER = "auto"
 SUPPORTED_VIDEO_ENCODERS = frozenset({"auto", "libx264", "h264_nvenc"})
 DEFAULT_SCAN_INTERVAL_SECONDS = 15
+DEFAULT_LINUX_AUDIO_SOURCE = "auto"
+DEFAULT_REPLAY_MAX_RECORDINGS_PER_RUN = 0
+DEFAULT_REPLAY_END_IDLE_SECONDS = 10
+MIN_REPLAY_END_IDLE_SECONDS = 3
 
 
 class ConfigError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class ReplayConfig:
+    enabled: bool = False
+    group: str = ""
+    folder: str = ""
+    name_pattern: str = ""
+    max_recordings_per_run: int = DEFAULT_REPLAY_MAX_RECORDINGS_PER_RUN
+    end_idle_seconds: int = DEFAULT_REPLAY_END_IDLE_SECONDS
+
+
+@dataclass(frozen=True)
+class LinuxConfig:
+    display: str = ""
+    audio_source: str = DEFAULT_LINUX_AUDIO_SOURCE
+    replay: ReplayConfig = field(default_factory=ReplayConfig)
 
 
 @dataclass(frozen=True)
@@ -26,6 +48,82 @@ class AppConfig:
     log_retention_days: int
     video_encoder: str = DEFAULT_VIDEO_ENCODER
     scan_interval_seconds: int = DEFAULT_SCAN_INTERVAL_SECONDS
+    linux: LinuxConfig = field(default_factory=LinuxConfig)
+
+
+def _parse_replay_config(raw: Any, target_groups: tuple[str, ...]) -> ReplayConfig:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ConfigError("linux.replay 必须是映射")
+
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("linux.replay.enabled 必须是布尔值")
+    group = raw.get("group", "")
+    if not isinstance(group, str):
+        raise ConfigError("linux.replay.group 必须是字符串")
+    folder = raw.get("folder", "")
+    if not isinstance(folder, str):
+        raise ConfigError("linux.replay.folder 必须是字符串")
+    name_pattern = raw.get("name_pattern", "")
+    if not isinstance(name_pattern, str):
+        raise ConfigError("linux.replay.name_pattern 必须是字符串")
+    if name_pattern:
+        try:
+            re.compile(name_pattern)
+        except re.error as error:
+            raise ConfigError(
+                f"linux.replay.name_pattern 不是合法的正则表达式: {error}"
+            ) from error
+    max_recordings = raw.get("max_recordings_per_run", DEFAULT_REPLAY_MAX_RECORDINGS_PER_RUN)
+    if isinstance(max_recordings, bool) or not isinstance(max_recordings, int):
+        raise ConfigError("linux.replay.max_recordings_per_run 必须是整数")
+    end_idle_seconds = raw.get("end_idle_seconds", DEFAULT_REPLAY_END_IDLE_SECONDS)
+    if isinstance(end_idle_seconds, bool) or not isinstance(end_idle_seconds, int):
+        raise ConfigError("linux.replay.end_idle_seconds 必须是整数")
+
+    normalized_group = group.strip()
+    if enabled:
+        if not normalized_group:
+            raise ConfigError("linux.replay.group 在启用回放补录时必须填写")
+        if normalized_group not in target_groups:
+            raise ConfigError(
+                f"linux.replay.group 必须在 target_groups 中: {normalized_group}"
+            )
+        if max_recordings < 0:
+            raise ConfigError("linux.replay.max_recordings_per_run 不能为负数")
+        if end_idle_seconds < MIN_REPLAY_END_IDLE_SECONDS:
+            raise ConfigError(
+                f"linux.replay.end_idle_seconds 必须不小于 {MIN_REPLAY_END_IDLE_SECONDS}"
+            )
+    return ReplayConfig(
+        enabled=enabled,
+        group=normalized_group,
+        folder=folder.strip(),
+        name_pattern=name_pattern,
+        max_recordings_per_run=max_recordings,
+        end_idle_seconds=end_idle_seconds,
+    )
+
+
+def _parse_linux_config(raw: Any, target_groups: tuple[str, ...]) -> LinuxConfig:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ConfigError("linux 必须是映射")
+
+    display = raw.get("display", "")
+    if not isinstance(display, str):
+        raise ConfigError("linux.display 必须是字符串")
+    audio_source = raw.get("audio_source", DEFAULT_LINUX_AUDIO_SOURCE)
+    if not isinstance(audio_source, str) or not audio_source.strip():
+        raise ConfigError("linux.audio_source 不能为空")
+    return LinuxConfig(
+        display=display.strip(),
+        audio_source=audio_source.strip(),
+        replay=_parse_replay_config(raw.get("replay"), target_groups),
+    )
 
 
 def _resolve_directory(base_dir: Path, value: Any, default: str, field: str) -> Path:
@@ -96,4 +194,5 @@ def load_config(path: Path) -> AppConfig:
         log_retention_days=retention_days,
         video_encoder=video_encoder,
         scan_interval_seconds=scan_interval_seconds,
+        linux=_parse_linux_config(raw.get("linux"), normalized_groups),
     )

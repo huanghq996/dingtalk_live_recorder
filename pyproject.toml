@@ -5,7 +5,8 @@ description = "按优先级监控并录制钉钉群直播"
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "maafw==5.12.3",
-    "pyaudiowpatch==0.2.12.8",
+    "pyaudiowpatch==0.2.12.8; sys_platform == 'win32'",
+    "python-xlib>=0.33,<0.34",
     "pyyaml>=6.0.2,<7",
 ]
 
@@ -14,6 +15,7 @@ dingtalk-live-recorder = "dingtalk_live_recorder.app:main"
 
 [dependency-groups]
 dev = [
+    "pillow>=11,<12",
     "pytest>=8.4,<9",
 ]
 
