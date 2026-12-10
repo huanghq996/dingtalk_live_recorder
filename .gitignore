@@ -16,6 +16,12 @@ recordings/
 logs/
 assets/debug/
 
+# Linux runtime artifacts
+.linux-backfill-state.json
+.linux-backfill-state.json.*.tmp
+*.part.mkv
+*.part.mkv.ffmpeg.log
+
 # Local overrides
 .env
 config.local.yaml

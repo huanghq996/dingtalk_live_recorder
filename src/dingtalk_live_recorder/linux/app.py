@@ -201,7 +201,18 @@ def run_linux_application(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="dingtalk-live-recorder",
-        description="Linux 钉钉直播监控录制与回放补录",
+        description=(
+            "钉钉直播监控录制与回放补录（Linux 原生 X11/XWayland 实现）。"
+            "默认 monitor 模式：按 target_groups 优先级扫描并录制直播。"
+        ),
+        epilog=(
+            "模式：monitor（默认，监控群聊直播并录制）\n"
+            "      --backfill（历史回放批量补录，需要启用 linux.replay）\n"
+            "退出码：0 正常停止或 Ctrl+C；1 未预期运行错误；"
+            "2 配置或目录错误；3 钉钉窗口/OCR 初始化失败；"
+            "4 target_groups 中所有群聊均无法识别。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--backfill",
