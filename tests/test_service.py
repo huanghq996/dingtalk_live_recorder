@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
+
+if sys.platform != "win32":
+    pytest.skip("Windows 自动化与入口测试，非 win32 平台跳过", allow_module_level=True)
 
 from dingtalk_live_recorder.app import (
     EXIT_DINGTALK_STARTUP_ERROR,
