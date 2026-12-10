@@ -1,6 +1,6 @@
 # 04 Linux 录制管线（x11grab + Pulse 混音 → MKV）
 
-Status: pending
+Status: done
 Blocked by: 02
 
 ## What to build
@@ -18,13 +18,13 @@ Blocked by: 02
 
 ## 验收项
 
-- [ ] `encoding.py` 的 4 个函数在 Linux 测试里通过（NVENC 探测成功/失败/显式失败三态、codec 参数）；Windows 现有 `tests/test_recorder.py` 断言不变仍通过（Windows 环境执行）。
-- [ ] 用 `lavfi` 合成输入（`testsrc` + `sine`）注入假 ffmpeg 命令的集成测试能产出 MKV，`ffprobe` 读到 h264/aac/1280×720/30fps（不依赖图形会话与声卡，测试通过参数替换把 `x11grab`/`pulse` 换成 `lavfi`）。
-- [ ] 录制命令包含 `-f x11grab`、`-window_id 0x<id>`、`-f pulse -i <音源>`、`loudnorm`、`scale=1280:720`，且输出以 `.part.mkv` 结尾（参数级单测）。
-- [ ] 停止路径：SIGINT 后 ffmpeg 正常退出 → 校验通过 → 文件名去掉 `.part`；校验失败保留 `.part.mkv` 并抛 `RecordingVerificationError`。
-- [ ] 窗口在录制中消失 → 停止并完成收尾；几何变化 → 停止、保留文件、抛 `WindowResizedError`。
-- [ ] 音频源 `auto` 在两个候选都不可用时抛 `AudioSourceError`，异常文本列出尝试过的音源名；配置显式音源时不探测其他名字。
-- [ ] `close()`/异常路径不残留 ffmpeg 进程（假进程断言被 terminate/kill 且 wait 过）。
+- [x] `encoding.py` 的 4 个函数在 Linux 测试里通过（NVENC 探测成功/失败/显式失败三态、codec 参数）；Windows 现有 `tests/test_recorder.py` 断言不变仍通过（Windows 环境执行）。
+- [x] 用 `lavfi` 合成输入（`testsrc` + `sine`）注入假 ffmpeg 命令的集成测试能产出 MKV，`ffprobe` 读到 h264/aac/1280×720/30fps（不依赖图形会话与声卡，测试通过参数替换把 `x11grab`/`pulse` 换成 `lavfi`）。
+- [x] 录制命令包含 `-f x11grab`、`-window_id 0x<id>`、`-f pulse -i <音源>`、`loudnorm`、`scale=1280:720`，且输出以 `.part.mkv` 结尾（参数级单测）。
+- [x] 停止路径：SIGINT 后 ffmpeg 正常退出 → 校验通过 → 文件名去掉 `.part`；校验失败保留 `.part.mkv` 并抛 `RecordingVerificationError`。
+- [x] 窗口在录制中消失 → 停止并完成收尾；几何变化 → 停止、保留文件、抛 `WindowResizedError`。
+- [x] 音频源 `auto` 在两个候选都不可用时抛 `AudioSourceError`，异常文本列出尝试过的音源名；配置显式音源时不探测其他名字。
+- [x] `close()`/异常路径不残留 ffmpeg 进程（假进程断言被 terminate/kill 且 wait 过）。
 
 ## 不做
 
