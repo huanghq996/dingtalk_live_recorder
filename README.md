@@ -102,7 +102,7 @@ uv run python -m dingtalk_live_recorder --backfill
 uv run python -m dingtalk_live_recorder --help
 ```
 
-Linux 下请使用 `python -m` 形式；`start-recorder.ps1` / `stop-recorder.ps1` 仅适用于 Windows。
+Linux 下 `uv run python -m dingtalk_live_recorder` 与 `uv run dingtalk-live-recorder` 等价，二者都经 `dingtalk_live_recorder.platform_entry` 按平台分派；`start-recorder.ps1` / `stop-recorder.ps1` 仅适用于 Windows。
 
 Linux 监控流程：聚焦钉钉主窗口 → 在会话列表里按 `target_groups` 顺序找「正在直播」横幅 → 点击进入直播窗口（最多等 10 秒）→ 直播窗口消失或每 2 秒 OCR 命中「直播已结束」后停止 → 关闭直播统计/结束类窗口（失败只记警告）→ 恢复定时扫描。某群「人数已满」或本次进入超时只跳过该群，循环继续。
 

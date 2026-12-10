@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.scripts]
-dingtalk-live-recorder = "dingtalk_live_recorder.app:main"
+dingtalk-live-recorder = "dingtalk_live_recorder.platform_entry:main"
 
 [dependency-groups]
 dev = [
