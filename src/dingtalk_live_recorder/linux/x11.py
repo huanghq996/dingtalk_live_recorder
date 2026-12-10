@@ -32,6 +32,7 @@ BUTTON_SCROLL_DOWN = 5
 BUTTON_SCROLL_LEFT = 6
 BUTTON_SCROLL_RIGHT = 7
 WM_DELETE_WINDOW = "WM_DELETE_WINDOW"
+MAX_WINDOW_DEPTH = 16
 
 
 class WindowNotFound(LookupError):
@@ -81,6 +82,18 @@ class RawWindow:
     protocols: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class RawChild:
+    """子窗口几何：``x``/``y`` 相对父窗口，mapped 只保留可见子窗口。"""
+
+    window_id: int
+    x: int
+    y: int
+    width: int
+    height: int
+    mapped: bool = True
+
+
 class WindowBackend(Protocol):
     """窗口层依赖的最小 X 操作集合。"""
 
@@ -91,6 +104,20 @@ class WindowBackend(Protocol):
     def move_pointer(self, x: int, y: int) -> None: ...
 
     def click(self, x: int, y: int, button: int) -> None: ...
+
+    def child_windows(self, window_id: int) -> list[RawChild]: ...
+
+    def send_button_event(
+        self,
+        window_id: int,
+        x: int,
+        y: int,
+        root_x: int,
+        root_y: int,
+        button: int,
+        *,
+        pressed: bool,
+    ) -> None: ...
 
     def raise_window(self, window_id: int) -> None: ...
 
@@ -166,15 +193,19 @@ def _with_backend(operation: Callable[[WindowBackend], _T]) -> _T:
         return operation(_get_backend())
 
 
-def list_dingtalk_windows() -> list[WindowInfo]:
-    """列出钉钉顶层窗口：WM_CLASS 匹配、标题非空、mapped 为真。"""
+def list_dingtalk_windows(*, include_untitled: bool = False) -> list[WindowInfo]:
+    """列出钉钉顶层窗口：WM_CLASS 匹配、mapped 为真。
+
+    默认要求标题非空；群文件抽屉等 CEF 窗口没有标题，需要
+    ``include_untitled=True`` 才能枚举到。
+    """
 
     def operation(backend: WindowBackend) -> list[WindowInfo]:
         windows = []
         for raw in backend.list_windows():
             if DINGTALK_WM_CLASS not in raw.wm_class:
                 continue
-            if not raw.title.strip():
+            if not include_untitled and not raw.title.strip():
                 continue
             if not raw.mapped:
                 continue
@@ -202,12 +233,94 @@ def find_main_window(title: str = DEFAULT_MAIN_WINDOW_TITLE) -> WindowInfo:
     raise WindowNotFound(title, windows)
 
 
+def _deepest_child(
+    backend: WindowBackend,
+    window_id: int,
+    x: int,
+    y: int,
+) -> tuple[int, int, int] | None:
+    """沿窗口树找到包含 (x, y) 的最深可见子窗口，返回其局部坐标。"""
+    lookup = getattr(backend, "child_windows", None)
+    if lookup is None:
+        return None
+    current_id, local_x, local_y = window_id, x, y
+    for _ in range(MAX_WINDOW_DEPTH):
+        children = lookup(current_id)
+        hit = None
+        # XQueryTree 按自底向上返回，倒序取最上层的可见子窗口。
+        for child in reversed(list(children)):
+            if not child.mapped:
+                continue
+            if (
+                child.x <= local_x < child.x + child.width
+                and child.y <= local_y < child.y + child.height
+            ):
+                hit = child
+                break
+        if hit is None:
+            break
+        local_x -= hit.x
+        local_y -= hit.y
+        current_id = hit.window_id
+    if current_id == window_id:
+        return None
+    return current_id, local_x, local_y
+
+
+def _send_button_presses(
+    window: WindowInfo,
+    x: int,
+    y: int,
+    button: int,
+    presses: int,
+) -> bool:
+    """把按下/抬起发给鼠标下的最深子窗口；不可用时返回 False 交给 XTest 兜底。"""
+    if presses <= 0:
+        return False
+    try:
+        backend = _get_backend()
+        sender = getattr(backend, "send_button_event", None)
+        if sender is None:
+            return False
+        hit = _deepest_child(backend, window.window_id, x, y)
+        if hit is None:
+            return False
+        child_id, local_x, local_y = hit
+        root_x = window.x + x
+        root_y = window.y + y
+        for _ in range(presses):
+            sender(
+                child_id,
+                local_x,
+                local_y,
+                root_x,
+                root_y,
+                button,
+                pressed=True,
+            )
+            sender(
+                child_id,
+                local_x,
+                local_y,
+                root_x,
+                root_y,
+                button,
+                pressed=False,
+            )
+        return True
+    except Exception:
+        LOGGER.warning("X11 send_event 输入失败，回退 XTest", exc_info=True)
+        return False
+
+
 def click(window: WindowInfo, x: int, y: int) -> None:
-    """把窗口内坐标换算成屏幕绝对坐标后，用 XTest 发按下/抬起。"""
+    """点击窗口内坐标：优先 send_event 给最深子窗口，失败回退 XTest。"""
     if not 0 <= x < window.width or not 0 <= y < window.height:
         raise ValueError(
             f"点击坐标超出窗口范围: ({x}, {y}) 不在 {window.width}x{window.height} 内"
         )
+    if _send_button_presses(window, x, y, BUTTON_LEFT, 1):
+        return
     absolute_x = window.x + x
     absolute_y = window.y + y
 
@@ -229,8 +342,8 @@ def scroll(
     if dx == 0 and dy == 0:
         return
     if at is None:
-        center_x = window.x + window.width // 2
-        center_y = window.y + window.height // 2
+        local_x = window.width // 2
+        local_y = window.height // 2
     else:
         local_x, local_y = at
         if not 0 <= local_x < window.width or not 0 <= local_y < window.height:
@@ -238,17 +351,31 @@ def scroll(
                 f"滚动坐标超出窗口范围: ({local_x}, {local_y}) "
                 f"不在 {window.width}x{window.height} 内"
             )
-        center_x = window.x + local_x
-        center_y = window.y + local_y
+
+    vertical = 0
+    if dy:
+        vertical = BUTTON_SCROLL_DOWN if dy > 0 else BUTTON_SCROLL_UP
+        if _send_button_presses(window, local_x, local_y, vertical, _scroll_notches(dy)):
+            vertical = 0
+    horizontal = 0
+    if dx:
+        horizontal = BUTTON_SCROLL_RIGHT if dx > 0 else BUTTON_SCROLL_LEFT
+        if _send_button_presses(window, local_x, local_y, horizontal, _scroll_notches(dx)):
+            horizontal = 0
+    if not vertical and not horizontal:
+        return
+
+    center_x = window.x + local_x
+    center_y = window.y + local_y
 
     def operation(backend: WindowBackend) -> None:
         backend.move_pointer(center_x, center_y)
-        button_y = BUTTON_SCROLL_DOWN if dy > 0 else BUTTON_SCROLL_UP
-        for _ in range(_scroll_notches(dy)):
-            backend.click(center_x, center_y, button_y)
-        button_x = BUTTON_SCROLL_RIGHT if dx > 0 else BUTTON_SCROLL_LEFT
-        for _ in range(_scroll_notches(dx)):
-            backend.click(center_x, center_y, button_x)
+        if vertical:
+            for _ in range(_scroll_notches(dy)):
+                backend.click(center_x, center_y, vertical)
+        if horizontal:
+            for _ in range(_scroll_notches(dx)):
+                backend.click(center_x, center_y, horizontal)
 
     _with_backend(operation)
 
@@ -479,6 +606,73 @@ class XlibBackend:
             self._display.sync()
         except Exception as error:
             raise X11Error(f"点击失败（{x}, {y}, button={button}）: {error}") from error
+
+    def child_windows(self, window_id: int) -> list[RawChild]:
+        from Xlib import X
+        from Xlib.error import BadWindow, XError
+
+        try:
+            tree = self._window(window_id).query_tree()
+        except BadWindow:
+            return []
+        except Exception as error:
+            raise X11Error(f"查询窗口 {window_id} 子树失败: {error}") from error
+        children = []
+        for child in tree.children:
+            try:
+                if child.get_attributes().map_state != X.IsViewable:
+                    continue
+                geometry = child.get_geometry()
+            except XError:
+                continue
+            children.append(
+                RawChild(
+                    window_id=child.id,
+                    x=geometry.x,
+                    y=geometry.y,
+                    width=geometry.width,
+                    height=geometry.height,
+                )
+            )
+        return children
+
+    def send_button_event(
+        self,
+        window_id: int,
+        x: int,
+        y: int,
+        root_x: int,
+        root_y: int,
+        button: int,
+        *,
+        pressed: bool,
+    ) -> None:
+        from Xlib import X
+        from Xlib.protocol import event
+
+        event_class = event.ButtonPress if pressed else event.ButtonRelease
+        try:
+            window = self._window(window_id)
+            message = event_class(
+                detail=button,
+                time=X.CurrentTime,
+                root=self._root.id,
+                window=window_id,
+                same_screen=1,
+                child=X.NONE,
+                root_x=root_x,
+                root_y=root_y,
+                event_x=x,
+                event_y=y,
+                state=0,
+            )
+            window.send_event(message, event_mask=X.NoEventMask, propagate=0)
+            self._display.flush()
+        except Exception as error:
+            kind = "ButtonPress" if pressed else "ButtonRelease"
+            raise X11Error(
+                f"发送 {kind} 到窗口 {window_id} 失败: {error}"
+            ) from error
 
     def raise_window(self, window_id: int) -> None:
         from Xlib import X

@@ -54,7 +54,8 @@ linux:
   replay:
     enabled: true
     group: " 小品种 "
-    folder: 26年-小品种专属
+    folders: [26年-小品种专属, 2025年回放]
+    days: 7
     name_pattern: "直播"
     max_recordings_per_run: 3
     end_idle_seconds: 5
@@ -67,10 +68,11 @@ linux:
     assert config.linux.replay == ReplayConfig(
         enabled=True,
         group="小品种",
-        folder="26年-小品种专属",
+        folders=("26年-小品种专属", "2025年回放"),
         name_pattern="直播",
         max_recordings_per_run=3,
         end_idle_seconds=5,
+        days=7,
     )
 
 
@@ -101,6 +103,22 @@ INVALID_REPLAY_CASES = [
     (
         'linux:\n  replay:\n    name_pattern: "["\n',
         "linux.replay.name_pattern",
+    ),
+    (
+        'linux:\n  replay:\n    folders: 26年-小品种专属\n',
+        "linux.replay.folders",
+    ),
+    (
+        'linux:\n  replay:\n    folders: ["26年-小品种专属", ""]\n',
+        "linux.replay.folders",
+    ),
+    (
+        "linux:\n  replay:\n    days: -1\n",
+        "linux.replay.days",
+    ),
+    (
+        "linux:\n  replay:\n    days: 1.5\n",
+        "linux.replay.days",
     ),
     (
         'linux:\n  audio_source: ""\n',

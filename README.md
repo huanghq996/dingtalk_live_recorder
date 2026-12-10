@@ -62,7 +62,8 @@ linux:
   replay:
     enabled: false            # 回放补录总开关；--backfill 要求为 true
     group: ""                 # 补录群名，enabled 时必须填写且必须在 target_groups 中
-    folder: ""                # 群文件面板里的文件夹名；空 = 当前根列表
+    folders: []               # 群文件抽屉里的文件夹名列表；空 = 根列表直接扫描
+    days: 0                   # 只保留文件名日期在最近 N 天内的回放；0 = 不限制
     name_pattern: ""          # 对文件名做 re.search 过滤；空 = 全部 .mp4
     max_recordings_per_run: 0 # 单次补录条数上限；0 = 不限
     end_idle_seconds: 10      # 播放进度无变化的判定秒数；enabled 时不得小于 3
@@ -75,12 +76,13 @@ linux:
 | `linux.audio_source` | 非空字符串 | `auto` | `auto` 时依次探测 `auto_null.monitor` 与默认 sink 的 `.monitor`；也可写死音源名。 |
 | `linux.replay.enabled` | 布尔 | `false` | 回放补录开关；`--backfill` 模式要求为 `true`。 |
 | `linux.replay.group` | 字符串 | `""` | 补录目标群，必须出现在 `target_groups` 中。 |
-| `linux.replay.folder` | 字符串 | `""` | 文件面板子文件夹名，空表示根列表。 |
+| `linux.replay.folders` | 字符串列表 | `[]` | 群文件抽屉里依次进入的文件夹名；空表示直接扫描根列表。 |
+| `linux.replay.days` | 整数 | `0` | 只保留文件名日期（`YYYY-MM-DD` 或 `YYYYMMDD`）在最近 N 天内的回放；`0` 不限；解析不出日期的文件记 WARNING 并跳过。 |
 | `linux.replay.name_pattern` | 字符串 | `""` | 正则，作用于文件名；必须能编译。 |
 | `linux.replay.max_recordings_per_run` | 整数 | `0` | 单次补录处理上限，`0` 不限。 |
 | `linux.replay.end_idle_seconds` | 整数 | `10` | 播放进度连续无变化多少秒判定回放结束，不得小于 `3`。 |
 
-校验规则：`linux` 必须是映射；`audio_source` 不能为空；`replay.enabled` 为真时 `group` 必填且在 `target_groups` 中、`max_recordings_per_run >= 0`、`end_idle_seconds >= 3`、`name_pattern` 必须能编译；不满足时按配置错误退出码 `2` 退出。
+校验规则：`linux` 必须是映射；`audio_source` 不能为空；`replay.folders` 必须是非空字符串列表、`days >= 0`；`replay.enabled` 为真时 `group` 必填且在 `target_groups` 中、`max_recordings_per_run >= 0`、`end_idle_seconds >= 3`、`name_pattern` 必须能编译；不满足时按配置错误退出码 `2` 退出。
 
 ### 运行
 
@@ -106,7 +108,7 @@ Linux 下 `uv run python -m dingtalk_live_recorder` 与 `uv run dingtalk-live-re
 
 Linux 监控流程：聚焦钉钉主窗口 → 在会话列表里按 `target_groups` 顺序找「正在直播」横幅 → 点击进入直播窗口（最多等 10 秒）→ 直播窗口消失或每 2 秒 OCR 命中「直播已结束」后停止 → 关闭直播统计/结束类窗口（失败只记警告）→ 恢复定时扫描。某群「人数已满」或本次进入超时只跳过该群，循环继续。
 
-回放补录流程：进群 → 打开 `文件` 页签 → 必要时进入 `replay.folder` → 从上到下收集 `.mp4` → 逐条打开回放窗口录制 → 按下文「录制文件」命名并校验 → 滚回列表继续。已完成的条目不重复录制，中断后再次执行会跳过 `done` 条目。
+回放补录流程：进群 → 点聊天头部「文件夹」图标打开 480x594 群文件抽屉 → 打开 `文件` 页签 → 按 `replay.folders` 依次进入文件夹（空则直接扫根列表）→ 从上到下收集 `.mp4`（按 `days` 过滤）→ 逐条打开回放窗口录制 → 按下文「录制文件」命名并校验 → 滚动列表继续，直到没有新条目。已完成的条目不重复录制，中断后再次执行会跳过 `done` 条目。
 
 ### 日志
 

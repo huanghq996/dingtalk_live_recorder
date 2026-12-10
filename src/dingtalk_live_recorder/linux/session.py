@@ -15,6 +15,7 @@ from typing import Any
 
 from ..config import LinuxConfig
 from . import x11
+from .desktop import SniMenuActivator, ensure_main_window_visible
 from .ocr import LinuxOcr
 from .ui import (
     ROOM_FULL_TEXT,
@@ -79,6 +80,7 @@ class LinuxDingTalkSession:
         monotonic: Callable[[], float] = time.monotonic,
         live_window_timeout: float = LIVE_WINDOW_TIMEOUT_SECONDS,
         poll_interval: float = LIVE_WINDOW_POLL_INTERVAL_SECONDS,
+        activator: Any | None = None,
     ) -> None:
         self._window = window
         self._ocr = ocr
@@ -87,6 +89,7 @@ class LinuxDingTalkSession:
         self._monotonic = monotonic
         self._live_window_timeout = live_window_timeout
         self._poll_interval = poll_interval
+        self._activator = activator
         self._conversation_roi: tuple[int, int, int, int] | None = None
 
     @property
@@ -105,6 +108,8 @@ class LinuxDingTalkSession:
             x11.set_display(config.display)
             window = x11.find_main_window()
             x11.focus(window)
+            activator = SniMenuActivator()
+            ensure_main_window_visible(window, activator=activator)
             ocr = LinuxOcr()
         except Exception as error:
             if ocr is not None:
@@ -117,7 +122,7 @@ class LinuxDingTalkSession:
             window.width,
             window.height,
         )
-        return cls(window, ocr)
+        return cls(window, ocr, activator=activator)
 
     def close(self) -> None:
         ocr, self._ocr = self._ocr, None
@@ -150,11 +155,22 @@ class LinuxDingTalkSession:
             )
         return None
 
-    def _capture_main(self):
-        return self._x11.capture(self._window)
+    def capture_main(self) -> Any:
+        """抓主窗口；全零时先尝试 SNI 菜单恢复，避免对黑屏做 OCR。"""
+        image = self._x11.capture(self._window)
+        if self._activator is None:
+            return image
+        return ensure_main_window_visible(
+            self._window,
+            x11_module=self._x11,
+            activator=self._activator,
+            initial=image,
+            sleep=self._sleep,
+            monotonic=self._monotonic,
+        )
 
     def _locate_conversation_roi(self) -> None:
-        image = self._capture_main()
+        image = self.capture_main()
         image_height, image_width = image.shape[:2]
         anchor_roi = (
             0,
@@ -172,7 +188,7 @@ class LinuxDingTalkSession:
         )
 
     def _inspect_group(self, group_name: str) -> _GroupInspection:
-        image = self._capture_main()
+        image = self.capture_main()
         image_height, image_width = image.shape[:2]
         if self._conversation_roi is None:
             raise RuntimeError("会话列表区域尚未定位")
@@ -192,7 +208,7 @@ class LinuxDingTalkSession:
         LOGGER.info("已点击群聊: %s", group_name)
         self._sleep(GROUP_CLICK_SETTLE_SECONDS)
 
-        group_image = self._capture_main()
+        group_image = self.capture_main()
         group_height, group_width = group_image.shape[:2]
         if group_height != image_height:
             self._conversation_roi = None

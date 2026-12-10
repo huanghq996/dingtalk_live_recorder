@@ -11,6 +11,7 @@ import pytest
 from dingtalk_live_recorder import platform_entry
 from dingtalk_live_recorder.config import AppConfig
 from dingtalk_live_recorder.linux import app as linux_app
+from dingtalk_live_recorder.linux import desktop
 from dingtalk_live_recorder.linux import session as linux_session
 from dingtalk_live_recorder.linux import x11
 from dingtalk_live_recorder.linux.ocr import OcrItem
@@ -158,6 +159,7 @@ def make_session(
     clock: FakeClock,
     *,
     live_window_timeout: float = 10.0,
+    activator: object | None = None,
 ) -> linux_session.LinuxDingTalkSession:
     return linux_session.LinuxDingTalkSession(
         x11_module.windows[0],
@@ -166,6 +168,7 @@ def make_session(
         sleep=clock.sleep,
         monotonic=clock.monotonic,
         live_window_timeout=live_window_timeout,
+        activator=activator,
     )
 
 
@@ -188,6 +191,58 @@ def make_scan_session() -> tuple[
     clock = FakeClock()
     session = make_session(x11_module, ocr, clock)
     return x11_module, ocr, clock, session
+
+
+class PaintingActivator:
+    def __init__(self, x11_module: FakeX11) -> None:
+        self._x11 = x11_module
+        self.calls = 0
+
+    def show_main_window(self) -> None:
+        self.calls += 1
+        self._x11.images[MAIN_ID] = np.full((640, 1022, 3), 239, dtype=np.uint8)
+
+
+class FailingActivator:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def show_main_window(self) -> None:
+        self.calls += 1
+
+
+def test_capture_main_recovers_black_window_through_activator() -> None:
+    main = window(MAIN_ID)
+    x11_module = FakeX11([main], {MAIN_ID: blank_image()})
+    activator = PaintingActivator(x11_module)
+    session = make_session(x11_module, FakeOcr(), FakeClock(), activator=activator)
+
+    image = session.capture_main()
+
+    assert float(image.mean()) == 239
+    assert activator.calls == 1
+
+
+def test_capture_main_raises_when_window_stays_black() -> None:
+    main = window(MAIN_ID)
+    x11_module = FakeX11([main], {MAIN_ID: blank_image()})
+    activator = FailingActivator()
+    clock = FakeClock()
+    session = make_session(x11_module, FakeOcr(), clock, activator=activator)
+
+    with pytest.raises(desktop.MainWindowUnavailableError, match="全黑"):
+        session.capture_main()
+
+    assert activator.calls == 1
+    assert clock.sleeps == [0.5] * 10
+
+
+def test_capture_main_without_activator_keeps_old_behaviour() -> None:
+    main = window(MAIN_ID)
+    x11_module = FakeX11([main], {MAIN_ID: blank_image()})
+    session = make_session(x11_module, FakeOcr(), FakeClock())
+
+    assert float(session.capture_main().mean()) == 0.0
 
 
 def queue_window(
@@ -663,6 +718,7 @@ def test_run_linux_application_maps_config_error_to_exit_code_2(tmp_path: Path) 
     [
         linux_session.LinuxStartupError("窗口不可用"),
         x11.WindowNotFound(MAIN_WINDOW_TITLE, []),
+        desktop.MainWindowUnavailableError("主窗口截图持续全黑"),
     ],
 )
 def test_run_linux_application_maps_window_unavailable_to_exit_code_3(

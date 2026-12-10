@@ -21,6 +21,7 @@ from ..logging_setup import (
     create_runtime_directories,
 )
 from . import x11
+from .desktop import MainWindowUnavailableError
 from .session import (
     AllGroupsUnrecognizedError,
     LinuxDingTalkSession,
@@ -186,7 +187,7 @@ def run_linux_application(
         if mode == MODE_BACKFILL:
             return _run_backfill(config, session, recorder, backfill_factory)
         run_linux_monitor(config, session, recorder)
-    except (LinuxStartupError, x11.WindowNotFound):
+    except (LinuxStartupError, x11.WindowNotFound, MainWindowUnavailableError):
         LOGGER.exception("钉钉窗口不可用")
         return EXIT_DINGTALK_WINDOW_ERROR
     except AllGroupsUnrecognizedError:

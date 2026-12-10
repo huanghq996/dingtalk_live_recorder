@@ -191,16 +191,24 @@ def test_find_room_full_ignores_normal_text() -> None:
     assert ui.find_room_full(items) is None
 
 
-# 验收 5：find_target 前缀匹配并取最右候选。
+# 验收 5：find_target 完全匹配优先，其次前缀匹配并取最右候选。
 
 
-def test_find_target_prefers_rightmost_candidate() -> None:
+def test_find_target_prefers_exact_then_rightmost_prefix() -> None:
     left_column = OcrItem("公司群", (120, 300, 99, 30))
     right_column = OcrItem("公司群 2", (700, 200, 110, 30))
     items = [left_column, right_column, OcrItem("小品种", (50, 100, 90, 30))]
-    assert ui.find_target(items, "公司群") is right_column
+    assert ui.find_target(items, "公司群") is left_column
     assert ui.find_target(items, "公司") is right_column
     assert ui.find_target(items, "不存在的群") is None
+
+
+def test_find_target_exact_group_beats_longer_tag_on_same_screen() -> None:
+    # 真实现场：群名「小品种」与 tag/头像文字「小品种师生」同屏，tag 在更右侧。
+    group = OcrItem("小品种", (348, 55, 42, 16))
+    tag = OcrItem("小品种师生", (401, 45, 101, 22))
+    assert ui.find_target([tag, group], "小品种") is group
+    assert ui.find_target([tag], "小品种") is tag
 
 
 # 验收 6：banner ROI 越界与边界。

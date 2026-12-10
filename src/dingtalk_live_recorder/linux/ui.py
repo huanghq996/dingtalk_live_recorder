@@ -128,10 +128,18 @@ def build_banner_roi(
 
 
 def find_target(items: Iterable[OcrItem], group_name: str) -> OcrItem | None:
+    """先取 normalize 后完全相等的候选，再退回前缀匹配（仍取最右）。
+
+    现场同时出现群名「小品种」和 tag/头像文字「小品种师生」，只按前缀取最右会点错。
+    """
     normalized_name = normalize_text(group_name)
-    candidates = [
+    results = list(items)
+    exact = [
+        item for item in results if normalize_text(item.text) == normalized_name
+    ]
+    candidates = exact or [
         item
-        for item in items
+        for item in results
         if normalize_text(item.text).startswith(normalized_name)
     ]
     if not candidates:

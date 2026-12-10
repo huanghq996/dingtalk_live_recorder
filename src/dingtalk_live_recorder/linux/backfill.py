@@ -1,4 +1,11 @@
-"""回放补录：在群文件面板里逐个打开 ``.mp4`` 回放并录制。
+"""回放补录：在群文件抽屉里逐个打开 ``.mp4`` 回放并录制。
+
+群文件面板在钉钉里是一个独立的 480x594 抽屉窗口（内容在 CEF 子窗口），
+关闭聊天头部「文件夹」图标才出现；本模块按真实窗口树导航：
+
+- 点击/滚动一律交给 ``x11`` 的最深子窗口 send_event 路径；
+- 抽屉已存在时直接复用，否则依次尝试文件夹图标候选点；
+- ``folders`` 支持多文件夹（空表示根列表），``days`` 按文件名日期过滤。
 
 只通过注入的 ``x11_module``/``ocr``/``recorder`` 碰外部系统；测试用假实现即可
 覆盖导航、去重、结束判定与失败续跑，不需要真实钉钉窗口，也不对用户窗口做写操作
@@ -12,6 +19,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +35,11 @@ from .ui import (
 LOGGER = logging.getLogger(__name__)
 
 FILE_TAB_TEXT = "文件"
+DRAWER_TABS = ("文件", "图片及视频", "链接")
+DRAWER_SIZE = (480, 594)
+FOLDER_ICON_CANDIDATES = ((899, 66), (859, 66))
+BACK_MARKERS = ("<", "＜", "‹", "←")
+FILE_DATE_PATTERN = re.compile(r"(20\d{2})-?(\d{2})-?(\d{2})")
 MP4_SUFFIX = ".mp4"
 MP4_EXPECTED = r"\.mp4$"
 PROGRESS_EXPECTED = r"\d+:\d+"
@@ -34,6 +47,8 @@ PROGRESS_PATTERN = re.compile(r"(\d{1,3}):(\d{2})\s*/\s*(\d{1,3}):(\d{2})")
 GROUP_CLICK_SETTLE_SECONDS = 0.8
 TAB_CLICK_SETTLE_SECONDS = 0.8
 FOLDER_CLICK_SETTLE_SECONDS = 0.8
+DRAWER_TIMEOUT_SECONDS = 5.0
+DRAWER_POLL_INTERVAL_SECONDS = 0.5
 PLAYBACK_WINDOW_TIMEOUT_SECONDS = 15.0
 PLAYBACK_WINDOW_POLL_INTERVAL_SECONDS = 0.5
 PLAYBACK_CLOSE_TIMEOUT_SECONDS = 5.0
@@ -54,7 +69,7 @@ class BackfillError(RuntimeError):
 
 
 class BackfillPageError(BackfillError):
-    """页面导航失败：找不到群、页签、文件夹或播放窗口。"""
+    """页面导航失败：找不到群、抽屉、页签、文件夹或播放窗口。"""
 
 
 @dataclass(frozen=True)
@@ -72,6 +87,17 @@ class ReplayResult:
     status: str
     output: Path | None = None
     error: str = ""
+
+
+def parse_file_date(file_name: str) -> date | None:
+    """从文件名解析 ``YYYY-MM-DD`` 或 ``YYYYMMDD``；解析不出返回 None。"""
+    match = FILE_DATE_PATTERN.search(file_name)
+    if match is None:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -172,7 +198,7 @@ class PlaybackEndDetector:
 
 
 class ReplayBackfill:
-    """群文件面板里的回放批量补录。"""
+    """群文件抽屉里的回放批量补录。"""
 
     def __init__(
         self,
@@ -186,6 +212,7 @@ class ReplayBackfill:
         ocr: Any | None = None,
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
+        today: Callable[[], date] = date.today,
         playback_timeout: float = PLAYBACK_WINDOW_TIMEOUT_SECONDS,
         poll_interval: float = PLAYBACK_WINDOW_POLL_INTERVAL_SECONDS,
     ) -> None:
@@ -201,74 +228,121 @@ class ReplayBackfill:
             raise BackfillError("回放补录缺少 OCR 实例")
         self._sleep = sleep
         self._monotonic = monotonic
+        self._today = today
         self._playback_timeout = playback_timeout
         self._poll_interval = poll_interval
         self._pattern = (
             re.compile(config.name_pattern) if config.name_pattern else None
         )
+        self._drawer: x11.WindowInfo | None = None
+        self._warned_dates: set[str] = set()
+        self._reused_playback: set[int] = set()
 
     # -- 主流程 -------------------------------------------------------------
 
     def run(self) -> list[ReplayResult]:
         results: list[ReplayResult] = []
         try:
-            panel_roi = self._prepare_file_panel()
+            self._prepare_group()
+            drawer = self._ensure_drawer()
+            self._select_file_tab(drawer)
         except BackfillPageError:
             raise
         except Exception as error:
-            raise BackfillPageError(f"进入回放文件面板失败: {error}") from error
+            raise BackfillPageError(f"进入回放文件抽屉失败: {error}") from error
 
         seen: set[str] = set()
         recorded = 0
-        scroll_rounds = 0
         max_recordings = int(self._config.max_recordings_per_run or 0)
+        folders = list(getattr(self._config, "folders", ())) or [""]
         try:
-            while True:
-                items = self._collect_items(panel_roi)
-                pending = [item for item in items if item.file_name not in seen]
-                if not pending:
-                    break
-                for item in pending:
-                    if max_recordings > 0 and recorded >= max_recordings:
-                        self._log_summary(results)
-                        return results
-                    seen.add(item.file_name)
-                    key = self._state.key(item.group, item.file_name)
-                    if self._state.is_done(key):
-                        LOGGER.info("回放已录制，跳过: %s", item.file_name)
-                        entry = self._state.entry(key) or {}
-                        output_text = entry.get("output")
-                        results.append(
-                            ReplayResult(
-                                item.group,
-                                item.file_name,
-                                RESULT_SKIPPED,
-                                output=Path(output_text) if output_text else None,
-                            )
-                        )
-                        continue
-                    recorded += 1
-                    results.append(self._process(item, key))
+            for folder in folders:
                 if max_recordings > 0 and recorded >= max_recordings:
                     break
-                scroll_rounds += 1
-                if scroll_rounds > MAX_SCROLL_ROUNDS:
-                    LOGGER.warning("文件列表滚动次数超过上限，结束本轮补录")
+                if folder:
+                    self._enter_folder(drawer, folder)
+                try:
+                    recorded = self._scan_folder(
+                        drawer,
+                        results,
+                        seen,
+                        recorded,
+                        max_recordings,
+                    )
+                finally:
+                    if folder:
+                        self._leave_folder(drawer)
+                if max_recordings > 0 and recorded >= max_recordings:
                     break
-                self._scroll(panel_roi)
         except BackfillPageError:
             if not results:
                 raise
-            LOGGER.exception("文件面板中途不可用，结束本轮并保留已处理结果")
+            LOGGER.exception("文件抽屉中途不可用，结束本轮并保留已处理结果")
         self._log_summary(results)
         return results
+
+    def _scan_folder(
+        self,
+        drawer: x11.WindowInfo,
+        results: list[ReplayResult],
+        seen: set[str],
+        recorded: int,
+        max_recordings: int,
+    ) -> int:
+        scroll_rounds = 0
+        while True:
+            rows = self._read_rows(drawer)
+            items = [item for item in rows if self._keep(item.file_name)]
+            for item in items:
+                if item.file_name in seen:
+                    continue
+                if max_recordings > 0 and recorded >= max_recordings:
+                    return recorded
+                seen.add(item.file_name)
+                key = self._state.key(item.group, item.file_name)
+                if self._state.is_done(key):
+                    LOGGER.info("回放已录制，跳过: %s", item.file_name)
+                    entry = self._state.entry(key) or {}
+                    output_text = entry.get("output")
+                    results.append(
+                        ReplayResult(
+                            item.group,
+                            item.file_name,
+                            RESULT_SKIPPED,
+                            output=Path(output_text) if output_text else None,
+                        )
+                    )
+                    continue
+                recorded += 1
+                results.append(self._process(item, key))
+            if max_recordings > 0 and recorded >= max_recordings:
+                return recorded
+            scroll_rounds += 1
+            if scroll_rounds > MAX_SCROLL_ROUNDS:
+                LOGGER.warning("文件列表滚动次数超过上限，结束本轮补录")
+                return recorded
+            before = {item.file_name for item in rows}
+            self._scroll(drawer)
+            after = {item.file_name for item in self._read_rows(drawer)}
+            if not after - before:
+                return recorded
 
     # -- 页面导航 -----------------------------------------------------------
 
     def _capture_main(self):
+        capture = getattr(self._session, "capture_main", None)
+        if callable(capture):
+            return capture()
         return self._x11.capture(self._window)
 
-    def _conversation_roi(self) -> tuple[int, int, int, int]:
+    def _list_windows(self) -> list[x11.WindowInfo]:
+        try:
+            return self._x11.list_dingtalk_windows(include_untitled=True)
+        except TypeError:
+            return self._x11.list_dingtalk_windows()
+
+    def _prepare_group(self) -> None:
+        self._x11.focus(self._window)
         image = self._capture_main()
         image_height, image_width = image.shape[:2]
         anchor_roi = (
@@ -279,24 +353,12 @@ class ReplayBackfill:
         )
         items = self._ocr.recognize(image, anchor_roi, [])
         anchor = find_anchor_pair(items, image_width, image_height)
-        return build_conversation_roi(anchor, items, image_width, image_height)
-
-    def _panel_roi(
-        self,
-        conversation_roi: tuple[int, int, int, int],
-        image_width: int,
-    ) -> tuple[int, int, int, int]:
-        left = conversation_roi[0] + conversation_roi[2]
-        if left >= image_width:
-            raise BackfillPageError("会话主面板区域无效")
-        image_height = self._capture_main().shape[0]
-        return left, 0, image_width - left, image_height
-
-    def _prepare_file_panel(self) -> tuple[int, int, int, int]:
-        self._x11.focus(self._window)
-        conversation_roi = self._conversation_roi()
-        image = self._capture_main()
-        image_height, image_width = image.shape[:2]
+        conversation_roi = build_conversation_roi(
+            anchor,
+            items,
+            image_width,
+            image_height,
+        )
         group = self._config.group
         items = self._ocr.recognize(image, conversation_roi, [re.escape(group)])
         target = find_target(items, group)
@@ -307,62 +369,147 @@ class ReplayBackfill:
         LOGGER.info("已进入回放目标群: %s", group)
         self._sleep(GROUP_CLICK_SETTLE_SECONDS)
 
-        panel_roi = self._panel_roi(conversation_roi, image_width)
-        tab = self._find_text(panel_roi, FILE_TAB_TEXT, prefix=True)
+    def _ensure_drawer(self) -> x11.WindowInfo:
+        drawer = self._find_drawer()
+        if drawer is not None:
+            self._drawer = drawer
+            LOGGER.info("复用已打开的群文件抽屉: 0x%x", drawer.window_id)
+            self._return_to_root(drawer)
+            return drawer
+        for x, y in FOLDER_ICON_CANDIDATES:
+            LOGGER.info("尝试点击聊天头部文件夹图标: (%d, %d)", x, y)
+            self._x11.click(self._window, x, y)
+            drawer = self._wait_for_drawer()
+            if drawer is not None:
+                return drawer
+        raise BackfillPageError("未找到群文件抽屉：点击聊天头部文件夹图标无效")
+
+    def _wait_for_drawer(self) -> x11.WindowInfo | None:
+        deadline = self._monotonic() + DRAWER_TIMEOUT_SECONDS
+        while True:
+            drawer = self._find_drawer()
+            if drawer is not None:
+                self._drawer = drawer
+                LOGGER.info("已打开群文件抽屉: 0x%x", drawer.window_id)
+                return drawer
+            if self._monotonic() >= deadline:
+                return None
+            self._sleep(DRAWER_POLL_INTERVAL_SECONDS)
+
+    def _find_drawer(self) -> x11.WindowInfo | None:
+        for window in self._list_windows():
+            if window.window_id == self._window.window_id:
+                continue
+            if (window.width, window.height) != DRAWER_SIZE:
+                continue
+            if not window.mapped:
+                continue
+            if self._drawer_ready(window):
+                return window
+        return None
+
+    def _drawer_ready(self, window: x11.WindowInfo) -> bool:
+        try:
+            image = self._x11.capture(window)
+        except Exception:
+            LOGGER.debug("抽屉截图失败: 0x%x", window.window_id, exc_info=True)
+            return False
+        height, width = image.shape[:2]
+        items = self._ocr.recognize(
+            image,
+            (0, 0, width, height),
+            [re.escape(tab) for tab in DRAWER_TABS],
+        )
+        texts = [normalize_text(item.text) for item in items]
+        return all(
+            any(normalize_text(tab) in text for text in texts)
+            for tab in DRAWER_TABS
+        )
+
+    def _select_file_tab(self, drawer: x11.WindowInfo) -> None:
+        tab = self._find_text(drawer, FILE_TAB_TEXT)
         if tab is None:
-            raise BackfillPageError(f"未找到「{FILE_TAB_TEXT}」页签")
+            raise BackfillPageError(f"群文件抽屉里未找到「{FILE_TAB_TEXT}」页签")
         x, y, width, height = tab.box
-        self._x11.click(self._window, x + width // 2, y + height // 2)
+        self._x11.click(drawer, x + width // 2, y + height // 2)
         self._sleep(TAB_CLICK_SETTLE_SECONDS)
 
-        folder = self._config.folder
-        if folder:
-            folder_item = self._find_text(panel_roi, folder, prefix=True)
-            if folder_item is None:
-                raise BackfillPageError(f"未找到回放文件夹: {folder}")
-            x, y, width, height = folder_item.box
-            self._x11.click(self._window, x + width // 2, y + height // 2)
-            LOGGER.info("已打开回放文件夹: %s", folder)
-            self._sleep(FOLDER_CLICK_SETTLE_SECONDS)
-        return panel_roi
+    def _enter_folder(self, drawer: x11.WindowInfo, folder: str) -> None:
+        item = self._find_text(drawer, folder, prefix=True)
+        if item is None:
+            raise BackfillPageError(f"未找到回放文件夹: {folder}")
+        x, y, width, height = item.box
+        self._x11.click(drawer, x + width // 2, y + height // 2)
+        LOGGER.info("已打开回放文件夹: %s", folder)
+        self._sleep(FOLDER_CLICK_SETTLE_SECONDS)
+
+    def _back_item(self, drawer: x11.WindowInfo):
+        image = self._x11.capture(drawer)
+        height, width = image.shape[:2]
+        # 抽屉顶部有公告时面包屑会被撑到列表上方（实测 y≈223），不能只看顶部 140px。
+        items = self._ocr.recognize(image, (0, 0, width, height), [])
+        back = [
+            item
+            for item in items
+            if normalize_text(item.text).startswith(BACK_MARKERS)
+        ]
+        if not back:
+            return None
+        return min(back, key=lambda candidate: (candidate.box[1], candidate.box[0]))
+
+    def _return_to_root(self, drawer: x11.WindowInfo) -> None:
+        for _ in range(3):
+            if self._back_item(drawer) is None:
+                return
+            self._leave_folder(drawer)
+        LOGGER.warning("抽屉仍停留在子文件夹，按当前目录继续扫描")
+
+    def _leave_folder(self, drawer: x11.WindowInfo) -> None:
+        item = self._back_item(drawer)
+        if item is not None:
+            x, y, item_width, item_height = item.box
+            self._x11.click(drawer, x + min(6, item_width // 2), y + item_height // 2)
+        else:
+            LOGGER.warning("未识别到返回面包屑，点击抽屉左上角返回")
+            self._x11.click(drawer, 12, 36)
+        self._sleep(FOLDER_CLICK_SETTLE_SECONDS)
 
     def _find_text(
         self,
-        roi: tuple[int, int, int, int],
+        window: x11.WindowInfo,
         text: str,
         *,
         prefix: bool = False,
     ):
-        image = self._capture_main()
-        items = self._ocr.recognize(image, roi, [re.escape(text)])
+        image = self._x11.capture(window)
+        height, width = image.shape[:2]
+        items = self._ocr.recognize(image, (0, 0, width, height), [re.escape(text)])
         expected = normalize_text(text)
-        candidates = [
-            item
-            for item in items
-            if (
-                normalize_text(item.text).startswith(expected)
-                if prefix
-                else normalize_text(item.text) == expected
-            )
-        ]
+        exact = [item for item in items if normalize_text(item.text) == expected]
+        candidates = exact or (
+            [
+                item
+                for item in items
+                if normalize_text(item.text).startswith(expected)
+            ]
+            if prefix
+            else []
+        )
         if not candidates:
             return None
         return min(candidates, key=lambda item: (item.box[1], item.box[0]))
 
-    def _collect_items(
-        self,
-        roi: tuple[int, int, int, int],
-    ) -> list[ReplayItem]:
-        image = self._capture_main()
-        items = self._ocr.recognize(image, roi, [MP4_EXPECTED])
-        collected: list[ReplayItem] = []
+    def _read_rows(self, drawer: x11.WindowInfo) -> list[ReplayItem]:
+        """OCR 当前可见的全部 ``.mp4`` 行，不做日期/正则过滤。"""
+        image = self._x11.capture(drawer)
+        height, width = image.shape[:2]
+        items = self._ocr.recognize(image, (0, 0, width, height), [MP4_EXPECTED])
+        rows = []
         for item in items:
             file_name = item.text.strip()
             if not file_name.lower().endswith(MP4_SUFFIX):
                 continue
-            if self._pattern is not None and self._pattern.search(file_name) is None:
-                continue
-            collected.append(
+            rows.append(
                 ReplayItem(
                     group=self._config.group,
                     file_name=file_name,
@@ -370,11 +517,37 @@ class ReplayBackfill:
                     box=item.box,
                 )
             )
-        return sorted(collected, key=lambda item: (item.box[1], item.box[0]))
+        return sorted(rows, key=lambda item: (item.box[1], item.box[0]))
 
-    def _scroll(self, roi: tuple[int, int, int, int]) -> None:
-        at = (roi[0] + roi[2] // 2, roi[1] + roi[3] // 2)
-        self._x11.scroll(self._window, 0, SCROLL_STEP_PIXELS, at=at)
+    def _keep(self, file_name: str) -> bool:
+        if self._pattern is not None and self._pattern.search(file_name) is None:
+            return False
+        days = int(getattr(self._config, "days", 0) or 0)
+        if days <= 0:
+            return True
+        cutoff = self._today() - timedelta(days=days)
+        file_date = parse_file_date(file_name)
+        if file_date is None:
+            if file_name not in self._warned_dates:
+                self._warned_dates.add(file_name)
+                LOGGER.warning("无法从文件名解析日期，跳过: %s", file_name)
+            return False
+        if file_date < cutoff:
+            LOGGER.debug("文件早于 %s 天窗口，跳过: %s", days, file_name)
+            return False
+        return True
+
+    def _collect_items(
+        self,
+        drawer: x11.WindowInfo,
+    ) -> list[ReplayItem]:
+        return [
+            item for item in self._read_rows(drawer) if self._keep(item.file_name)
+        ]
+
+    def _scroll(self, drawer: x11.WindowInfo) -> None:
+        at = (drawer.width // 2, drawer.height // 2)
+        self._x11.scroll(drawer, 0, SCROLL_STEP_PIXELS, at=at)
         self._sleep(SCROLL_SETTLE_SECONDS)
 
     # -- 单条补录 -----------------------------------------------------------
@@ -420,10 +593,24 @@ class ReplayBackfill:
                 error=str(error),
             )
         finally:
-            if playback is not None:
+            if (
+                playback is not None
+                and playback.window_id not in self._reused_playback
+            ):
                 self._close_playback(playback)
 
     def _open_item(self, item: ReplayItem) -> x11.WindowInfo:
+        for window in self._list_windows():
+            if window.window_id == self._window.window_id:
+                continue
+            if self._drawer is not None and window.window_id == self._drawer.window_id:
+                continue
+            if window.title.strip().lower() == item.file_name.lower():
+                LOGGER.info("复用已打开的回放播放窗口: %s", window.title)
+                self._reused_playback.add(window.window_id)
+                return window
+        if self._drawer is None:
+            raise BackfillPageError("群文件抽屉不可用")
         fresh = self._find_item(item.file_name)
         if fresh is None:
             raise BackfillPageError(f"文件不在可见列表: {item.file_name}")
@@ -431,7 +618,7 @@ class ReplayBackfill:
             window.window_id for window in self._x11.list_dingtalk_windows()
         }
         x, y, width, height = fresh.box
-        self._x11.click(self._window, x + width // 2, y + height // 2)
+        self._x11.click(self._drawer, x + width // 2, y + height // 2)
         deadline = self._monotonic() + self._playback_timeout
         while self._monotonic() < deadline:
             for window in self._x11.list_dingtalk_windows():
@@ -446,11 +633,9 @@ class ReplayBackfill:
         raise BackfillPageError(f"等待回放播放窗口超时: {item.file_name}")
 
     def _find_item(self, file_name: str) -> ReplayItem | None:
-        # 点击前重新截屏，避免使用过期坐标；面板区域按当前会话布局重算。
-        conversation_roi = self._conversation_roi()
-        image_width = self._capture_main().shape[1]
-        panel_roi = self._panel_roi(conversation_roi, image_width)
-        for candidate in self._collect_items(panel_roi):
+        if self._drawer is None:
+            return None
+        for candidate in self._collect_items(self._drawer):
             if candidate.file_name == file_name:
                 return candidate
         return None

@@ -89,7 +89,13 @@ uv run python -c "from dingtalk_live_recorder.linux import x11; w=x11.find_main_
 
 预期成功：打印 `(高, 宽, 3)` 与 `uint8`，尺寸与窗口几何一致。
 
-预期失败：全黑画面或尺寸为 0——窗口被完全遮挡/最小化，XWayland 合成器未提供内容；先聚焦并让窗口可见再试。
+预期失败：全黑画面或尺寸为 0——钉钉可能被关到托盘（X 顶层仍 mapped 但 pixmap 全黑）；程序启动时会通过 SNI DBusMenu「打开钉钉」自动重试最多 5 秒。手工验证恢复路径（会请求显示主窗口，不重启钉钉）：
+
+```bash
+uv run python -c "from dingtalk_live_recorder.linux import x11, desktop; w=x11.find_main_window(); img=x11.capture(w); print('mean', float(img.mean())); desktop.ensure_main_window_visible(w, activator=desktop.SniMenuActivator()); print('recovered')"
+```
+
+预期成功：若原本全黑，命令会调用 SNI 菜单后打印 `recovered`；仍全黑时抛 `主窗口截图持续全黑`，按实际记录钉钉是否在托盘、SNI 菜单里是否有「打开钉钉」。
 
 ## 6. 离线录制管线（不需要图形会话，只读）
 
@@ -145,7 +151,7 @@ uv run python -c "from dingtalk_live_recorder.linux import x11; [print(hex(w.win
 
 失败现象：日志警告关闭失败且窗口残留；记录残留窗口标题，说明需要扩充匹配规则。
 
-## 10. 回放补录（需用户在场，未复现）
+## 10. 回放补录（需用户在场）
 
 先把 `config.yaml` 的 `linux.replay` 改为：
 
@@ -153,12 +159,27 @@ uv run python -c "from dingtalk_live_recorder.linux import x11; [print(hex(w.win
 linux:
   replay:
     enabled: true
-    group: 小品种          # 必须是 target_groups 里的群名
-    folder: 26年-小品种专属 # 留空表示根列表
+    group: 小品种                  # 必须是 target_groups 里的群名
+    folders: [26年-小品种专属]     # 留空 [] 表示直接扫描根列表
+    days: 7                       # 只录最近 7 天；0 不限
     name_pattern: ""
     max_recordings_per_run: 1
     end_idle_seconds: 10
 ```
+
+先确认群文件抽屉的基本事实（只读以外的点击由第 10 步整批覆盖）：
+
+1. 群里点聊天头部「文件夹」图标（无文字，5 图标布局约 `(899, 66)`、6 图标布局约 `(859, 66)`），应弹出独立 `480x594` 抽屉；标题为空，内容在 CEF 子窗口里。
+2. 抽屉顶部有「文件 / 图片及视频 / 链接」三个页签；列表默认 `从近到远`。
+3. 进入文件夹后顶部出现 `< 群名 /文件夹名` 面包屑，点左侧箭头可返回。
+
+然后用一条只读命令确认抽屉窗口能被枚举（抽屉已打开时执行）：
+
+```bash
+uv run python -c "from dingtalk_live_recorder.linux import x11; [print(hex(w.window_id), repr(w.title), f'{w.width}x{w.height}') for w in x11.list_dingtalk_windows(include_untitled=True) if (w.width, w.height) == (480, 594)]"
+```
+
+预期现象：恰好一行 `480x594` 的抽屉窗口；没有则说明抽屉未打开或尺寸变化，先按实际记录，不要改代码去猜。
 
 然后执行：
 
@@ -166,11 +187,17 @@ linux:
 uv run python -m dingtalk_live_recorder --backfill; echo "exit=$?"
 ```
 
-预期现象（未复现，整批未跑通）：日志 `已进入回放目标群`、`已打开回放文件夹`、`已打开回放播放窗口`、`回放补录完成`；`output_dir` 出现 `<群名>_回放_<文件名>_<时间戳>.mkv` 与 `.linux-backfill-state.json`；退出码 `0`。
+预期现象：日志 `已进入回放目标群`、`已打开群文件抽屉`（或 `复用已打开的群文件抽屉`）、`已打开回放文件夹`、`已打开回放播放窗口`、`回放补录完成`；`output_dir` 出现 `<群名>_回放_<文件名>_<时间戳>.mkv` 与 `.linux-backfill-state.json`；退出码 `0`。
+
+验收点击是否真实生效（XWayland 下 XTest 的 MotionNotify 到不了应用）：
+
+- 点击后抽屉真的出现，而不是「日志说点了但窗口没动」；若只出现日志不出现抽屉，检查 `x11.click` 是否走了 `send_event` 到最深子窗口。
+- 文件行点击后出现标题为文件名的播放窗口；滚动列表时列表确实移动。
+- `days` 生效：列表里早于最近 N 天的文件不会进入录制，日志可看到跳过记录；文件名解析不出日期时出现 `无法从文件名解析日期，跳过` WARNING。
 
 再次执行同一条命令：已 `done` 的条目日志为 `回放已录制，跳过`，不会重复录制。
 
-失败现象：`回放补录页面错误`（找不到群/页签/文件夹/播放窗口）时退出码 `1`；单条失败会记 `failed` 并在状态文件中保留 `error`。
+失败现象：`回放补录页面错误`（找不到群/抽屉/页签/文件夹/播放窗口）时退出码 `1`；单条失败会记 `failed` 并在状态文件中保留 `error`。
 
 ## 11. 假补录后工作区仍然干净
 

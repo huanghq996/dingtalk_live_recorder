@@ -27,10 +27,11 @@ class ConfigError(RuntimeError):
 class ReplayConfig:
     enabled: bool = False
     group: str = ""
-    folder: str = ""
+    folders: tuple[str, ...] = ()
     name_pattern: str = ""
     max_recordings_per_run: int = DEFAULT_REPLAY_MAX_RECORDINGS_PER_RUN
     end_idle_seconds: int = DEFAULT_REPLAY_END_IDLE_SECONDS
+    days: int = 0
 
 
 @dataclass(frozen=True)
@@ -63,9 +64,14 @@ def _parse_replay_config(raw: Any, target_groups: tuple[str, ...]) -> ReplayConf
     group = raw.get("group", "")
     if not isinstance(group, str):
         raise ConfigError("linux.replay.group 必须是字符串")
-    folder = raw.get("folder", "")
-    if not isinstance(folder, str):
-        raise ConfigError("linux.replay.folder 必须是字符串")
+    folders_raw = raw.get("folders", [])
+    if not isinstance(folders_raw, list):
+        raise ConfigError("linux.replay.folders 必须是字符串列表")
+    folders = []
+    for item in folders_raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError("linux.replay.folders 每项必须是非空字符串")
+        folders.append(item.strip())
     name_pattern = raw.get("name_pattern", "")
     if not isinstance(name_pattern, str):
         raise ConfigError("linux.replay.name_pattern 必须是字符串")
@@ -82,6 +88,11 @@ def _parse_replay_config(raw: Any, target_groups: tuple[str, ...]) -> ReplayConf
     end_idle_seconds = raw.get("end_idle_seconds", DEFAULT_REPLAY_END_IDLE_SECONDS)
     if isinstance(end_idle_seconds, bool) or not isinstance(end_idle_seconds, int):
         raise ConfigError("linux.replay.end_idle_seconds 必须是整数")
+    days = raw.get("days", 0)
+    if isinstance(days, bool) or not isinstance(days, int):
+        raise ConfigError("linux.replay.days 必须是整数")
+    if days < 0:
+        raise ConfigError("linux.replay.days 不能为负数")
 
     normalized_group = group.strip()
     if enabled:
@@ -100,10 +111,11 @@ def _parse_replay_config(raw: Any, target_groups: tuple[str, ...]) -> ReplayConf
     return ReplayConfig(
         enabled=enabled,
         group=normalized_group,
-        folder=folder.strip(),
+        folders=tuple(folders),
         name_pattern=name_pattern,
         max_recordings_per_run=max_recordings,
         end_idle_seconds=end_idle_seconds,
+        days=days,
     )
 
 

@@ -1,9 +1,10 @@
-"""回放补录测试：假 X11/OCR/录制器，覆盖去重、失败续跑、导航与结束判定。"""
+"""回放补录测试：假 X11/OCR/录制器，覆盖抽屉导航、去重、日期过滤、失败续跑与结束判定。"""
 
 from __future__ import annotations
 
 import logging
 import re
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -18,26 +19,39 @@ from dingtalk_live_recorder.linux.backfill import (
     BackfillPageError,
     PlaybackEndDetector,
     ReplayBackfill,
+    parse_file_date,
 )
 from dingtalk_live_recorder.linux.ocr import OcrItem
 from dingtalk_live_recorder.linux.state import BackfillState
+from dingtalk_live_recorder.linux.ui import normalize_text
 
 MAIN_ID = 0x80001D
 MAIN_TITLE = "钉钉"
+DRAWER_ID = 0x801000
+DRAWER_WIDTH = 480
+DRAWER_HEIGHT = 594
 GROUP = "目标群"
 FOLDER = "回放文件夹"
+TODAY = date(2026, 12, 11)
 ANCHOR = OcrItem("未读1", (10, 10, 40, 20))
 GROUP_BOX = (20, 300, 80, 20)
-TAB_BOX = (600, 60, 40, 20)
-FOLDER_BOX = (600, 150, 120, 20)
-FILE_X = 600
-FILE_TOP = 220
-FILE_HEIGHT = 40
+TAB_BOX = (10, 10, 50, 20)
+FOLDER_X = 20
+FOLDER_TOP = 120
+FOLDER_HEIGHT = 30
+FILE_X = 20
+FILE_TOP = 200
+FILE_HEIGHT = 30
 FILE_WIDTH = 300
+FOLDER_ICON_POINT = (899, 66)
 
 
 def blank_image() -> np.ndarray:
     return np.zeros((640, 1022, 3), dtype=np.uint8)
+
+
+def drawer_image() -> np.ndarray:
+    return np.zeros((DRAWER_HEIGHT, DRAWER_WIDTH, 3), dtype=np.uint8)
 
 
 class FakeClock:
@@ -54,25 +68,32 @@ class FakeClock:
 
 
 class FakeUi:
-    """同时实现 x11 模块与 OCR 接口的假界面。"""
+    """同时实现 x11 模块与 OCR 接口：主窗口 + 480x594 群文件抽屉。"""
 
     def __init__(
         self,
         files: list[str],
         *,
         group: str = GROUP,
-        folder: str = "",
+        folders: dict[str, list[str]] | None = None,
+        replay_folders: list[str] | None = None,
         page_size: int = 3,
+        icon_clickable: bool = True,
+        tabs_present: bool = True,
     ) -> None:
         self.window = x11.WindowInfo(MAIN_ID, MAIN_TITLE, 0, 0, 1022, 640, True)
-        self.files = list(files)
+        self.root_files = list(files)
+        self.folders = dict(folders or {})
+        self.replay_folders = list(replay_folders or [])
         self.page_size = page_size
         self.offset = 0
+        self.current_folder: str | None = None
         self.group = group
-        self.folder = folder
         self.group_present = True
-        self.tab_present = True
         self.folder_present = True
+        self.icon_clickable = icon_clickable
+        self.tabs_present = tabs_present
+        self.drawer: x11.WindowInfo | None = None
         self.windows: dict[int, x11.WindowInfo] = {MAIN_ID: self.window}
         self.images: dict[int, np.ndarray] = {MAIN_ID: blank_image()}
         self.clicks: list[tuple[int, int, int]] = []
@@ -84,19 +105,28 @@ class FakeUi:
 
     # -- X11 接口 -----------------------------------------------------------
 
-    def list_dingtalk_windows(self) -> list[x11.WindowInfo]:
-        return list(self.windows.values())
+    def list_dingtalk_windows(
+        self,
+        *,
+        include_untitled: bool = False,
+    ) -> list[x11.WindowInfo]:
+        return [
+            window
+            for window in self.windows.values()
+            if include_untitled or window.title.strip()
+        ]
 
     def capture(self, window: x11.WindowInfo) -> np.ndarray:
         return self.images[window.window_id]
 
     def click(self, window: x11.WindowInfo, x: int, y: int) -> None:
         self.clicks.append((window.window_id, x, y))
-        if window.window_id != MAIN_ID:
+        if window.window_id == MAIN_ID:
+            if self.icon_clickable and (x, y) == FOLDER_ICON_POINT:
+                self.open_drawer()
             return
-        name = self._file_at(x, y)
-        if name is not None:
-            self._open_playback(name)
+        if self.drawer is not None and window.window_id == self.drawer.window_id:
+            self._drawer_click(x, y)
 
     def focus(self, window: x11.WindowInfo) -> None:
         self.focuses.append(window.window_id)
@@ -110,7 +140,7 @@ class FakeUi:
         at: tuple[int, int] | None = None,
     ) -> None:
         self.scrolls.append((dx, dy, at))
-        self.offset = min(self.offset + self.page_size, len(self.files))
+        self.offset = min(self.offset + self.page_size, len(self._current_files()))
 
     def close_window(self, window: x11.WindowInfo) -> bool:
         self.closed.append(window.window_id)
@@ -129,37 +159,101 @@ class FakeUi:
         roi: tuple[int, int, int, int],
         expected: list[str],
     ) -> list[OcrItem]:
-        if not expected:
-            return [ANCHOR]
-        if expected == [MP4_EXPECTED]:
-            return [
-                OcrItem(
-                    name,
-                    (FILE_X, FILE_TOP + index * FILE_HEIGHT, FILE_WIDTH, 20),
-                )
-                for index, name in enumerate(self._visible())
-            ]
-        if expected == [re.escape("文件")]:
-            return [OcrItem("文件", TAB_BOX)] if self.tab_present else []
-        if expected == [PROGRESS_EXPECTED]:
+        if image is self.images.get(MAIN_ID):
+            if not expected:
+                return [ANCHOR]
+            if expected == [re.escape(self.group)]:
+                return [OcrItem(self.group, GROUP_BOX)] if self.group_present else []
             return []
-        if self.folder and expected == [re.escape(self.folder)]:
-            return [OcrItem(self.folder, FOLDER_BOX)] if self.folder_present else []
-        if expected == [re.escape(self.group)]:
-            return [OcrItem(self.group, GROUP_BOX)] if self.group_present else []
+        if self.drawer is not None and image is self.images.get(self.drawer.window_id):
+            items = self._drawer_items()
+            if not expected:
+                return items
+            return [
+                item
+                for item in items
+                if any(
+                    re.search(pattern, normalize_text(item.text))
+                    for pattern in expected
+                )
+            ]
         return []
 
-    # -- 辅助 ---------------------------------------------------------------
+    # -- 抽屉与文件状态 -----------------------------------------------------
+
+    def open_drawer(self) -> None:
+        if self.drawer is not None:
+            return
+        self.drawer = x11.WindowInfo(
+            DRAWER_ID,
+            "",
+            0,
+            0,
+            DRAWER_WIDTH,
+            DRAWER_HEIGHT,
+            True,
+        )
+        self.windows[DRAWER_ID] = self.drawer
+        self.images[DRAWER_ID] = drawer_image()
+
+    def _current_files(self) -> list[str]:
+        if self.current_folder is None:
+            return self.root_files
+        return self.folders.get(self.current_folder, [])
 
     def _visible(self) -> list[str]:
-        return self.files[self.offset : self.offset + self.page_size]
+        return self._current_files()[self.offset : self.offset + self.page_size]
 
-    def _file_at(self, x: int, y: int) -> str | None:
-        if x < 500 or y < FILE_TOP:
-            return None
-        index = (y - FILE_TOP) // FILE_HEIGHT
-        visible = self._visible()
-        return visible[index] if index < len(visible) else None
+    def _file_items(self) -> list[OcrItem]:
+        return [
+            OcrItem(name, (FILE_X, FILE_TOP + index * FILE_HEIGHT, FILE_WIDTH, 20))
+            for index, name in enumerate(self._visible())
+        ]
+
+    def _folder_items(self) -> list[OcrItem]:
+        if self.current_folder is not None or not self.folder_present:
+            return []
+        return [
+            OcrItem(name, (FOLDER_X, FOLDER_TOP + index * FOLDER_HEIGHT, 180, 20))
+            for index, name in enumerate(self.folders)
+        ]
+
+    def _drawer_items(self) -> list[OcrItem]:
+        items = []
+        if self.tabs_present:
+            items.extend(
+                [
+                    OcrItem("文件", TAB_BOX),
+                    OcrItem("图片及视频", (80, 10, 90, 20)),
+                    OcrItem("链接", (190, 10, 50, 20)),
+                ]
+            )
+        items.extend(self._folder_items())
+        if self.current_folder is not None:
+            items.append(
+                OcrItem(f"< {self.group} /{self.current_folder}", (4, 4, 240, 20))
+            )
+        items.extend(self._file_items())
+        return items
+
+    def _drawer_click(self, x: int, y: int) -> None:
+        if y < 40:
+            if self.current_folder is not None and x < 120:
+                self.current_folder = None
+                self.offset = 0
+            return
+        if self.current_folder is None and self.folder_present:
+            index = (y - FOLDER_TOP) // FOLDER_HEIGHT
+            names = list(self.folders)
+            if FOLDER_TOP <= y and 0 <= index < len(names):
+                self.current_folder = names[index]
+                self.offset = 0
+                return
+        if y >= FILE_TOP:
+            index = (y - FILE_TOP) // FILE_HEIGHT
+            visible = self._visible()
+            if 0 <= index < len(visible):
+                self._open_playback(visible[index])
 
     def _open_playback(self, name: str) -> None:
         self._next_window_id += 1
@@ -233,6 +327,7 @@ def make_backfill(
     *,
     name_pattern: str = "",
     max_recordings: int = 0,
+    days: int = 0,
     recorder: FakeRecorder | None = None,
     state: BackfillState | None = None,
 ) -> tuple[ReplayBackfill, FakeRecorder, BackfillState]:
@@ -241,10 +336,11 @@ def make_backfill(
     config = ReplayConfig(
         enabled=True,
         group=ui.group,
-        folder=ui.folder,
+        folders=tuple(ui.replay_folders),
         name_pattern=name_pattern,
         max_recordings_per_run=max_recordings,
         end_idle_seconds=10,
+        days=days,
     )
     recorder = recorder or FakeRecorder(output_dir)
     state = state or make_state(output_dir)
@@ -259,6 +355,7 @@ def make_backfill(
         ocr=ui,
         sleep=clock.sleep,
         monotonic=clock.monotonic,
+        today=lambda: TODAY,
         playback_timeout=5.0,
         poll_interval=0.5,
     )
@@ -421,7 +518,11 @@ def test_state_records_exact_output_and_part_paths(tmp_path: Path) -> None:
 def test_missing_folder_raises_without_clicking_files_or_touching_state(
     tmp_path: Path,
 ) -> None:
-    ui = FakeUi(["第一集.mp4"], folder=FOLDER)
+    ui = FakeUi(
+        [],
+        folders={FOLDER: ["第一集.mp4"]},
+        replay_folders=[FOLDER],
+    )
     ui.folder_present = False
     backfill, recorder, state = make_backfill(ui, tmp_path)
 
@@ -431,7 +532,9 @@ def test_missing_folder_raises_without_clicking_files_or_touching_state(
     assert recorder.calls == []
     assert state.entries() == {}
     assert not [
-        click for click in ui.clicks if click[1] >= FILE_X and click[2] >= FILE_TOP
+        click
+        for click in ui.clicks
+        if click[0] == DRAWER_ID and click[2] >= FILE_TOP
     ]
 
 
@@ -493,6 +596,172 @@ def test_only_closes_playback_windows_opened_by_backfill(tmp_path: Path) -> None
     assert not [
         click for click in ui.clicks if click[0] in (user_window.window_id, live_window.window_id)
     ]
+
+
+@pytest.mark.parametrize(
+    ("file_name", "expected"),
+    [
+        ("2026-12-10直播答疑.mp4", date(2026, 12, 10)),
+        ("20261209答疑.mp4", date(2026, 12, 9)),
+        ("前缀2026-12-03平淡期.mp4", date(2026, 12, 3)),
+        ("没有日期.mp4", None),
+        ("2026-13-40错误.mp4", None),
+    ],
+)
+def test_parse_file_date(file_name: str, expected: date | None) -> None:
+    assert parse_file_date(file_name) == expected
+
+
+def test_drawer_is_opened_from_folder_icon_and_files_clicked_in_drawer(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(["第一集.mp4"])
+    backfill, recorder, _state = make_backfill(ui, tmp_path)
+
+    backfill.run()
+
+    assert ui.drawer is not None
+    assert [click for click in ui.clicks if click[0] == MAIN_ID] == [
+        (MAIN_ID, 60, 310),
+        (MAIN_ID, *FOLDER_ICON_POINT),
+    ]
+    assert len(recorder.calls) == 1
+    assert [click for click in ui.clicks if click[0] == DRAWER_ID][-1] == (
+        DRAWER_ID,
+        FILE_X + FILE_WIDTH // 2,
+        FILE_TOP + 10,
+    )
+
+
+def test_existing_drawer_is_reused_without_clicking_icon(tmp_path: Path) -> None:
+    ui = FakeUi(["第一集.mp4"])
+    ui.open_drawer()
+    backfill, recorder, _state = make_backfill(ui, tmp_path)
+
+    backfill.run()
+
+    assert (MAIN_ID, *FOLDER_ICON_POINT) not in ui.clicks
+    assert len(recorder.calls) == 1
+
+
+def test_reused_drawer_inside_folder_is_returned_to_root(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(
+        [],
+        folders={"旧目录": ["旧集.mp4"], FOLDER: ["第一集.mp4"]},
+        replay_folders=[FOLDER],
+    )
+    ui.open_drawer()
+    ui.current_folder = "旧目录"
+    backfill, recorder, _state = make_backfill(ui, tmp_path)
+
+    results = backfill.run()
+
+    assert [item.file_name for item in results] == ["第一集.mp4"]
+    assert len(recorder.calls) == 1
+    assert ui.current_folder is None
+
+
+def test_folder_icon_failure_raises_page_error(tmp_path: Path) -> None:
+    ui = FakeUi(["第一集.mp4"], icon_clickable=False)
+    backfill, recorder, state = make_backfill(ui, tmp_path)
+
+    with pytest.raises(BackfillPageError, match="抽屉"):
+        backfill.run()
+
+    assert recorder.calls == []
+    assert state.entries() == {}
+
+
+def test_drawer_without_tabs_is_not_treated_as_file_panel(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(["第一集.mp4"], icon_clickable=False, tabs_present=False)
+    ui.open_drawer()
+    backfill, recorder, _state = make_backfill(ui, tmp_path)
+
+    with pytest.raises(BackfillPageError, match="抽屉"):
+        backfill.run()
+
+    assert recorder.calls == []
+
+
+def test_scans_multiple_folders_and_returns_to_root(tmp_path: Path) -> None:
+    ui = FakeUi(
+        [],
+        folders={"A相册": ["A集.mp4"], "B相册": ["B集.mp4"]},
+        replay_folders=["A相册", "B相册"],
+    )
+    backfill, recorder, _state = make_backfill(ui, tmp_path)
+
+    results = backfill.run()
+
+    assert [item.file_name for item in results] == ["A集.mp4", "B集.mp4"]
+    assert len(recorder.calls) == 2
+    assert ui.current_folder is None
+    # 进入两个文件夹各一次，返回根列表各一次。
+    assert sum(1 for click in ui.clicks if click[0] == DRAWER_ID and click[2] < 40) >= 1
+
+
+def test_days_filter_keeps_recent_and_warns_about_unparsable(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    ui = FakeUi(
+        [
+            "2026-12-10直播答疑.mp4",
+            "2026-12-01旧回放.mp4",
+            "20261209答疑.mp4",
+            "没有日期.mp4",
+        ]
+    )
+    backfill, recorder, _state = make_backfill(ui, tmp_path, days=3)
+
+    results = backfill.run()
+
+    assert [item.file_name for item in results] == [
+        "2026-12-10直播答疑.mp4",
+        "20261209答疑.mp4",
+    ]
+    assert len(recorder.calls) == 2
+    assert any(
+        "无法从文件名解析日期" in record.getMessage()
+        and "没有日期.mp4" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_days_zero_does_not_parse_or_drop_files(tmp_path: Path) -> None:
+    ui = FakeUi(["没有日期.mp4", "2026-12-01旧回放.mp4"])
+    backfill, recorder, _state = make_backfill(ui, tmp_path, days=0)
+
+    results = backfill.run()
+
+    assert [item.file_name for item in results] == [
+        "没有日期.mp4",
+        "2026-12-01旧回放.mp4",
+    ]
+    assert len(recorder.calls) == 2
+
+
+def test_reuses_matching_playback_window_without_closing_it(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(["第一集.mp4"])
+    existing = x11.WindowInfo(0x700003, "第一集.mp4", 0, 0, 1360, 960, True)
+    ui.windows[existing.window_id] = existing
+    ui.images[existing.window_id] = blank_image()
+    backfill, recorder, state = make_backfill(ui, tmp_path)
+
+    results = backfill.run()
+
+    assert [item.status for item in results] == ["done"]
+    assert recorder.calls[0][0] == existing.window_id
+    assert existing.window_id not in ui.closed
+    assert existing.window_id in ui.windows
+    assert state.status(state.key(GROUP, "第一集.mp4")) == "done"
 
 
 # -- 播放结束判定 -----------------------------------------------------------
