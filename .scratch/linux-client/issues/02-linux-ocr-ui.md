@@ -13,7 +13,7 @@ Blocked by: 01
   - 只有「未读」（现场就是这样）→ 用包含它的那一行作锚点，左边界取同一行更靠左的文本最小 x（如时间/日期），没有就用锚点 x 减锚点宽，右边界取锚点右缘；
   - 完全没有锚点 → 抛 `ConversationListNotFoundError`。
 - 会话 ROI 从锚点行下方开始（top 不变），保证群列表完整；banner ROI 从会话 ROI 右侧起，高度为 `min(图像高, max(180, 图像高//3))`，越界时抛 `RuntimeError`（与 Windows 文案一致）。
-- 文字归一化继续用 `re.sub(r"\s+", "", text)`；`find_target` 用前缀匹配取最右候选；`find_live_banner` 取含「正在直播」的最上候选；`find_live_marker` 取以「直播」开头且不含「正在直播」的最上候选；新增 `find_room_full`（含「人数已满」任意位置）。
+- 文字归一化继续用 `re.sub(r"\s+", "", text)`；`find_target` 先取完全匹配，无完全匹配时再按前缀匹配取最右候选（同屏「小品种」与「小品种师生」时选完全匹配的「小品种」，不误点后者）；`find_live_banner` 取含「正在直播」的最上候选；`find_live_marker` 取以「直播」开头且不含「正在直播」的最上候选；新增 `find_room_full`（含「人数已满」任意位置）。
 
 ## 验收项
 
@@ -21,7 +21,7 @@ Blocked by: 01
 - [x] 只有「未读」没有「消息」的图，`find_anchor_pair`/`build_conversation_roi` 能给出覆盖群列表的 ROI；两者都没有时抛 `ConversationListNotFoundError`。
 - [x] `find_live_banner` 对「正在直播」返回最上候选，对「直播已结束」返回 `None`；`find_end_marker` 认「直播 已 结束」（带空格）并返回其 box。
 - [x] `find_room_full` 认「直播间人数已满」「人数已满，请稍后再试」，对普通文案返回 `None`。
-- [x] `find_target` 用前缀匹配并在多个候选里取最右（多列布局）候选；群名不存在返回 `None`。
+- [x] `find_target` 群名完全匹配优先；无完全匹配时前缀候选取最右；都不存在返回 `None`。同屏出现「小品种」与更右侧的「小品种师生」时选完全匹配的「小品种」，不误选右侧文字。
 - [x] `build_banner_roi` 在会话 ROI 右侧越界时抛错，正常输入返回的 ROI 不超出图像边界。
 - [x] OCR 无法初始化（缺模型/加载失败）时抛 `OcrInitializationError`，`close()` 幂等。
 - [x] 新增测试在无 DISPLAY 的机器上全部通过（只依赖 PIL 渲染与假图像，不建立 X 连接）。

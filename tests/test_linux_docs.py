@@ -67,6 +67,7 @@ def test_readme_linux_keys_match_config_parser() -> None:
     replay = linux_section.get("replay")
     assert isinstance(replay, dict)
     assert set(replay) == _accepted_keys("_parse_replay_config")
+    assert {"folder", "folders"} <= set(replay)
 
 
 def _gitignore_patterns() -> list[str]:

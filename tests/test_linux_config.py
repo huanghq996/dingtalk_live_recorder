@@ -76,6 +76,62 @@ linux:
     )
 
 
+def test_replay_folder_is_alias_for_single_folder(tmp_path: Path) -> None:
+    config = load_config(
+        _write_config(
+            tmp_path,
+            BASE
+            + """
+linux:
+  replay:
+    enabled: true
+    group: 小品种
+    folder: " 26年-小品种专属 "
+""",
+        )
+    )
+
+    assert config.linux.replay.folders == ("26年-小品种专属",)
+
+
+def test_empty_folder_and_folders_scan_root_list(tmp_path: Path) -> None:
+    config = load_config(
+        _write_config(
+            tmp_path,
+            BASE
+            + """
+linux:
+  replay:
+    enabled: true
+    group: 小品种
+    folder: ""
+    folders: []
+""",
+        )
+    )
+
+    assert config.linux.replay.folders == ()
+
+
+def test_replay_folders_take_precedence_over_folder(tmp_path: Path) -> None:
+    config = load_config(
+        _write_config(
+            tmp_path,
+            BASE
+            + """
+linux:
+  replay:
+    enabled: true
+    group: 小品种
+    folder: 旧目录
+    folders: [A相册, B相册]
+""",
+        )
+    )
+
+    assert config.linux.replay.folders == ("A相册", "B相册")
+
+
 INVALID_REPLAY_CASES = [
     (
         'linux:\n  replay:\n    enabled: true\n    group: ""\n',
@@ -103,6 +159,10 @@ INVALID_REPLAY_CASES = [
     (
         'linux:\n  replay:\n    name_pattern: "["\n',
         "linux.replay.name_pattern",
+    ),
+    (
+        'linux:\n  replay:\n    folder: ["26年-小品种专属"]\n',
+        "linux.replay.folder",
     ),
     (
         'linux:\n  replay:\n    folders: 26年-小品种专属\n',

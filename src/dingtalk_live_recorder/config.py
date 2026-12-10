@@ -64,6 +64,10 @@ def _parse_replay_config(raw: Any, target_groups: tuple[str, ...]) -> ReplayConf
     group = raw.get("group", "")
     if not isinstance(group, str):
         raise ConfigError("linux.replay.group 必须是字符串")
+    folder_raw = raw.get("folder", "")
+    if not isinstance(folder_raw, str):
+        raise ConfigError("linux.replay.folder 必须是字符串")
+    folder = folder_raw.strip()
     folders_raw = raw.get("folders", [])
     if not isinstance(folders_raw, list):
         raise ConfigError("linux.replay.folders 必须是字符串列表")
@@ -72,6 +76,8 @@ def _parse_replay_config(raw: Any, target_groups: tuple[str, ...]) -> ReplayConf
         if not isinstance(item, str) or not item.strip():
             raise ConfigError("linux.replay.folders 每项必须是非空字符串")
         folders.append(item.strip())
+    if not folders and folder:
+        folders = [folder]
     name_pattern = raw.get("name_pattern", "")
     if not isinstance(name_pattern, str):
         raise ConfigError("linux.replay.name_pattern 必须是字符串")

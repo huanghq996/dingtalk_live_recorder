@@ -184,13 +184,14 @@ linux:
   replay:
     enabled: false
     group: ""                 # 必填（enabled 时），且必须在 target_groups 里
-    folder: ""                # 文件面板里的文件夹名，空 = 当前根列表
+    folder: ""                # 兼容旧配置：folders 为空时等价 folders=[folder]；两者都空 = 根列表
+    folders: []               # 可多个，依次进入；非空时优先于 folder
     name_pattern: ""          # 对文件名做 re.search，空 = 全部 .mp4
     max_recordings_per_run: 0 # 0 = 不限
     end_idle_seconds: 10      # 播放进度无变化的判定秒数
 ```
 
-校验：`linux.audio_source` 非空；`replay.enabled` 为真时 `group` 必须在 `target_groups` 中、`max_recordings_per_run >= 0`、`end_idle_seconds >= 3`；`name_pattern` 必须能编译。配置错误仍退出 2。
+校验：`linux.audio_source` 非空；`replay.folder` 必须是字符串、`replay.folders` 必须是非空字符串列表；`folders` 为空且 `folder` 非空时按 `folders=(folder,)` 处理，两者都空表示直接扫描根列表，两者同时非空时以 `folders` 为准；`replay.enabled` 为真时 `group` 必须在 `target_groups` 中、`max_recordings_per_run >= 0`、`end_idle_seconds >= 3`；`name_pattern` 必须能编译。配置错误仍退出 2。
 
 ## 录制文件
 
@@ -209,6 +210,7 @@ linux:
 ## 测试与证据
 
 - `ui.py`、`state.py`、配置校验、ffmpeg 参数构造走单元测试；OCR 用 PIL + 本机 Noto CJK 字体现场渲染文字生成图片，**不提交真实钉钉截图**（避免把用户群名、课程画面带进公开仓库）。
+- `backfill.py` 的起始确认与结束判定走表驱动单元测试：起始进度读不出时最多重试 3 次，仍无法确认则当前条记 `failed`（不写 `done`、不进入 idle 兜底）；只有已观察到正常推进后，OCR 读不出进度时才按 idle 停止并记 WARNING；初始 `00:00 / 00:00` 或停在结尾不会立刻判结束。
 - X11 层用假后端测坐标换算与错误分支；`ffmpeg` 录制用 `lavfi` 合成画面与 `anullsrc/sine` 音频做集成测试，验证 mux 与 `ffprobe` 校验，不需要图形会话。
 - 需要真实 X 的测试用环境变量开关，缺 DISPLAY 时跳过。
 - 能证明：窗口枚举、截图、录制、mux、校验、状态恢复、扫描决策。不能证明：真实直播、人数已满、结束概览窗、整批补录；这些只写证据边界与手工 smoke 步骤，不得写成通过。
