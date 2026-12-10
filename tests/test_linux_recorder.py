@@ -120,6 +120,7 @@ def verified(monkeypatch) -> list[Path]:
         return {"format": {"duration": "1.0", "size": "1024"}}
 
     monkeypatch.setattr(recorder, "probe_recording", fake_probe)
+    monkeypatch.setattr(recorder, "probe_audio_mean_volume", lambda *_: -20.0)
     return probed
 
 
@@ -487,3 +488,74 @@ def test_lavfi_recording_produces_verified_mkv(tmp_path: Path, window_stub) -> N
     assert (video["width"], video["height"]) == (1280, 720)
     assert video["r_frame_rate"] == "30/1"
     assert audio["codec_name"] == "aac"
+    mean_volume = recorder.probe_audio_mean_volume(live_recorder._ffmpeg, result)
+    assert mean_volume is not None
+    assert mean_volume > recorder.AUDIO_SILENCE_MEAN_VOLUME_DB
+
+
+class SilentLavfiRecorder(LavfiRecorder):
+    """同上，但音频源换成 ``anullsrc``，用来复现录制期音频通路丢失。"""
+
+    def _build_command(self, window, display, audio_source, part_path):
+        return recorder.build_record_command(
+            self._ffmpeg,
+            window.window_id,
+            display,
+            audio_source,
+            part_path,
+            self._video_codec,
+            video_input=LAVFI_VIDEO_INPUT,
+            audio_input=["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono"],
+        )
+
+
+def test_silent_audio_recording_is_flagged_and_file_kept(
+    tmp_path: Path, window_stub
+) -> None:
+    if not (recorder.shutil.which("ffmpeg") and recorder.shutil.which("ffprobe")):
+        pytest.skip("本机没有 ffmpeg/ffprobe")
+
+    live_recorder = SilentLavfiRecorder(
+        tmp_path, video_encoder="libx264", audio_source="unused"
+    )
+    deadline = time.monotonic() + 1.5
+
+    with pytest.raises(recorder.RecordingAudioSilentError, match="音频静音"):
+        live_recorder.record(
+            WINDOW, "合成静音", stop=lambda: time.monotonic() >= deadline
+        )
+
+    finals = [path for path in tmp_path.glob("*.mkv") if ".part.mkv" not in path.name]
+    assert len(finals) == 1
+    assert finals[0].stat().st_size > 0
+    assert not list(tmp_path.glob("*.part.mkv"))
+
+
+def test_audio_volume_probe_returns_none_without_statistic(
+    tmp_path: Path, monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class FakeResult:
+        returncode = 0
+        stdout = ""
+        stderr = "[Parsed_volumedetect_0 @ 0x0] max_volume: -3.0 dB"
+
+    monkeypatch.setattr(
+        recorder.subprocess, "run", lambda *args, **kwargs: FakeResult()
+    )
+
+    assert recorder.probe_audio_mean_volume("ffmpeg", tmp_path / "x.mkv") is None
+    assert "未返回音频音量统计" in caplog.text
+
+
+def test_unreadable_audio_volume_warns_and_keeps_recording(
+    tmp_path: Path, window_stub, fake_popen, verified, monkeypatch, caplog
+) -> None:
+    monkeypatch.setattr(recorder, "probe_audio_mean_volume", lambda *_: None)
+    live_recorder = _make_recorder(tmp_path)
+
+    with caplog.at_level("WARNING"):
+        result = live_recorder.record(WINDOW, "公司群", stop=lambda: True)
+
+    assert result.exists()
+    assert ".part" not in result.name
+    assert "无法读取录制音频音量，跳过音频静音校验" in caplog.text

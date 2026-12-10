@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import signal
 import subprocess
@@ -50,6 +51,9 @@ FFMPEG_STOP_TIMEOUT_SECONDS = 30
 FFMPEG_TERMINATE_TIMEOUT_SECONDS = 5
 AUDIO_PROBE_TIMEOUT_SECONDS = 10
 AUDIO_PROBE_DURATION_SECONDS = 0.3
+AUDIO_VOLUME_TIMEOUT_SECONDS = 120
+AUDIO_SILENCE_MEAN_VOLUME_DB = -80.0
+MEAN_VOLUME_PATTERN = re.compile(r"mean_volume:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dB")
 SINK_DISCOVERY_TIMEOUT_SECONDS = 10
 AUTO_AUDIO_SOURCE = "auto"
 AUTO_NULL_MONITOR = "auto_null.monitor"
@@ -84,6 +88,10 @@ class WindowResizedError(RuntimeError):
 
 class RecordingVerificationError(RuntimeError):
     """ffprobe 校验失败；``.part.mkv`` 保留供排查。"""
+
+
+class RecordingAudioSilentError(RuntimeError):
+    """录制音频整体静音；文件保留供排查，不记为完成。"""
 
 
 class EndDetector(Protocol):
@@ -336,6 +344,51 @@ def probe_recording(ffprobe: str, output_path: Path) -> dict:
     return detail
 
 
+def probe_audio_mean_volume(ffmpeg: str, path: Path) -> float | None:
+    """用 ``volumedetect`` 读录制音频平均音量；读不到统计返回 None。
+
+    只解码音频（``-vn``），不重新编码；纯静音时 ffmpeg 输出 ``-91.0 dB``
+    或 ``-inf dB``，两者都按静音处理。
+    """
+    try:
+        result = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-nostdin",
+                "-nostats",
+                "-loglevel",
+                "info",
+                "-i",
+                str(path),
+                "-vn",
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=AUDIO_VOLUME_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        LOGGER.warning("读取录制音频音量失败: %s: %s", path, error)
+        return None
+    match = MEAN_VOLUME_PATTERN.search(result.stderr)
+    if match is None:
+        LOGGER.warning("ffmpeg 未返回音频音量统计: %s", path)
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        LOGGER.warning("音频音量统计无法解析: %s: %r", path, match.group(1))
+        return None
+
+
 def _log_tail(log_path: Path) -> str:
     try:
         lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -438,6 +491,7 @@ class LinuxLiveRecorder:
             ) from error
 
         part_path.rename(final_path)
+        self._verify_audio(final_path, interrupted)
         log_path.unlink(missing_ok=True)
         LOGGER.info(
             "录制文件完成: group=%s, path=%s, duration=%ss, size=%s bytes",
@@ -474,6 +528,24 @@ class LinuxLiveRecorder:
             part_path,
             self._video_codec,
         )
+
+    def _verify_audio(self, final_path: Path, interrupted: bool) -> None:
+        """音频整体静音按录制失败处理；读不到音量统计只记 WARNING 放行。"""
+        mean_volume = probe_audio_mean_volume(self._ffmpeg, final_path)
+        if mean_volume is None:
+            LOGGER.warning("无法读取录制音频音量，跳过音频静音校验: %s", final_path)
+            return
+        if mean_volume > AUDIO_SILENCE_MEAN_VOLUME_DB:
+            return
+        error = RecordingAudioSilentError(
+            f"录制音频静音: mean_volume={mean_volume:.1f} dB"
+            f" <= {AUDIO_SILENCE_MEAN_VOLUME_DB:.0f} dB"
+        )
+        LOGGER.error("%s，保留 %s", error, final_path)
+        if interrupted:
+            LOGGER.error("收到 Ctrl+C 且录制音频静音，保留 %s 后退出", final_path)
+            raise KeyboardInterrupt from error
+        raise error
 
     def _resolve_audio_source(self) -> str:
         if self._audio_source != AUTO_AUDIO_SOURCE:

@@ -23,6 +23,7 @@ from dingtalk_live_recorder.linux.backfill import (
     parse_file_date,
 )
 from dingtalk_live_recorder.linux.ocr import OcrItem
+from dingtalk_live_recorder.linux.recorder import RecordingAudioSilentError
 from dingtalk_live_recorder.linux.state import BackfillState
 from dingtalk_live_recorder.linux.ui import normalize_text
 
@@ -354,6 +355,14 @@ class FakeRecorder:
         return path
 
 
+class SilentAudioRecorder(FakeRecorder):
+    """写出完整文件后按音频静音抛错，模拟真实录制器的收尾校验。"""
+
+    def record(self, *args, **kwargs) -> Path:
+        path = super().record(*args, **kwargs)
+        raise RecordingAudioSilentError("录制音频静音: mean_volume=-91.0 dB <= -80 dB")
+
+
 class DetectorDrivenRecorder(FakeRecorder):
     """像真实录制器一样轮询 stop 检测器，再写出产物。"""
 
@@ -528,6 +537,28 @@ def test_recording_failure_marks_failed_and_continues(
     assert len(ui.opened) == 3
     assert sorted(ui.closed) == sorted(ui.opened)
     assert any("成功=2, 跳过=0, 失败=1" in record.getMessage() for record in caplog.records)
+
+
+def test_audio_silent_recording_marks_failed_and_keeps_file(tmp_path: Path) -> None:
+    ui = FakeUi(["第一集.mp4"], progress_texts=["00:01 / 00:20"])
+    recorder = SilentAudioRecorder(tmp_path / "recordings")
+    backfill, _recorder, state = make_backfill(
+        ui,
+        tmp_path,
+        recorder=recorder,
+        probe_duration=lambda _path: 20.0,
+    )
+    key = state.key(GROUP, "第一集.mp4")
+
+    results = backfill.run()
+
+    assert [item.status for item in results] == ["failed"]
+    assert "音频静音" in results[0].error
+    entry = state.entry(key)
+    assert entry["status"] == "failed"
+    assert "音频静音" in entry["error"]
+    assert Path(entry["output"]).exists()
+    assert not state.is_done(key)
 
 
 def test_ctrl_c_keeps_entry_recoverable_without_marking_done(

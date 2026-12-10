@@ -121,7 +121,7 @@ Linux 监控流程：聚焦钉钉主窗口 → 在会话列表里按 `target_gro
 - 直播：`<群名>_YYYYMMDD_HHMMSS.mkv`，例如 `小品种_20261210_133651.mkv`。
 - 补录：`<群名>_回放_<文件名去扩展名>_YYYYMMDD_HHMMSS.mkv`。
 - 文件名中的 `< > : " / \ | ? *` 与首尾空格、点会被替换或去除；空结果回退为「直播」。
-- 启动时先写 `*.part.mkv`，`ffprobe` 校验通过后才去掉 `.part`；校验失败保留 `*.part.mkv` 与 `*.part.mkv.ffmpeg.log` 供排查。
+- 启动时先写 `*.part.mkv`，`ffprobe` 校验通过后才去掉 `.part`；校验失败保留 `*.part.mkv` 与 `*.part.mkv.ffmpeg.log` 供排查。去掉 `.part` 后还会用 `ffmpeg -af volumedetect` 读音频平均音量，均值 ≤ -80 dB 判为「音频静音」并按录制失败处理（保留最终 `.mkv`，补录条目标 `failed`）；读不到音量统计只记 WARNING 放行。
 - 补录状态文件：`<output_dir>/.linux-backfill-state.json`（去重键为 `群名|文件名`）；条目在录制前记录本次最终输出与 `.part` 路径，恢复时只清理该条目记录的确切 `.part` 文件及其 `.ffmpeg.log`，旧状态缺该字段时保留无法归属的残片并记 WARNING。
 - 录制参数：H.264（`libx264`/`h264_nvenc`）、1280×720、30 FPS、AAC 128 kbps/48 kHz，音频经 `loudnorm`；配置含义与 Windows 一致。
 
