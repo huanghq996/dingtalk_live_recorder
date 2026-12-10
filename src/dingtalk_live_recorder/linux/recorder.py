@@ -99,7 +99,8 @@ class EndDetector(Protocol):
     def close(self) -> None: ...
 
 
-def _safe_filename(value: str) -> str:
+def safe_filename(value: str) -> str:
+    """把 Windows/X11 文件名非法字符替换为 ``_``，空结果回退到「直播」。"""
     cleaned = "".join(
         "_" if character in '<>:"/\\|?*' else character for character in value
     )
@@ -348,12 +349,16 @@ class LinuxLiveRecorder:
         group_name: str,
         *,
         stop: Callable[[], bool] | None = None,
+        output_stem: str | None = None,
     ) -> Path:
-        """录制直播间直到停止条件命中；成功返回最终文件，失败保留 ``.part.mkv``。"""
+        """录制直播间直到停止条件命中；成功返回最终文件，失败保留 ``.part.mkv``。
+
+        ``output_stem`` 覆盖默认的 ``群名`` 前缀（回放补录用），仍会追加时间戳。
+        """
         display = x11.get_display()
         audio_source = self._resolve_audio_source()
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        stem = f"{_safe_filename(group_name)}_{timestamp}"
+        stem = f"{safe_filename(output_stem or group_name)}_{timestamp}"
         final_path = self._output_dir / f"{stem}.mkv"
         part_path = self._output_dir / f"{stem}.part.mkv"
         log_path = part_path.with_name(f"{part_path.name}.ffmpeg.log")
