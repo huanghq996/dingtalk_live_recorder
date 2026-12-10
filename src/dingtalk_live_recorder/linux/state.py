@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -29,6 +30,7 @@ STATUS_DONE = "done"
 STATUS_FAILED = "failed"
 STATUSES = frozenset({STATUS_PENDING, STATUS_RECORDING, STATUS_DONE, STATUS_FAILED})
 PROBE_TIMEOUT_SECONDS = 30
+PART_SUFFIX_PATTERN = re.compile(r"^\d{8}_\d{6}\.part\.mkv(?:\.ffmpeg\.log)?$")
 
 
 def entry_key(group: str, file_name: str) -> str:
@@ -47,8 +49,8 @@ def _default_probe(path: Path) -> bool:
         return False
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
-        LOGGER.warning("未找到 ffprobe，改用文件大小判断录制文件可读: %s", path)
-        return path.stat().st_size > 0
+        LOGGER.warning("未找到 ffprobe，无法校验录制文件，不视为已完成: %s", path)
+        return False
     try:
         result = subprocess.run(
             [
@@ -241,10 +243,23 @@ class BackfillState:
         return f"{safe_filename(group)}_回放_{safe_filename(stem)}_"
 
     def clean_partials(self, key: str) -> int:
-        """删除该条目遗留的 ``*.part.mkv`` 与对应 ffmpeg 日志。"""
+        """删除该条目遗留的 ``*.part.mkv`` 与对应 ffmpeg 日志。
+
+        只匹配 ``<前缀><YYYYmmdd_HHMMSS>.part.mkv[.ffmpeg.log]``：前缀更长的
+        其他条目以及含 glob 特殊字符的文件名不会被误删。
+        """
         prefix = self.part_prefix(key)
+        try:
+            candidates = list(self._output_dir.iterdir())
+        except FileNotFoundError:
+            return 0
         removed = 0
-        for leftover in self._output_dir.glob(f"{prefix}*.part.mkv*"):
+        for leftover in candidates:
+            name = leftover.name
+            if not name.startswith(prefix):
+                continue
+            if PART_SUFFIX_PATTERN.match(name[len(prefix):]) is None:
+                continue
             try:
                 leftover.unlink()
             except FileNotFoundError:

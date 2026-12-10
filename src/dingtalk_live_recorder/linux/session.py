@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -294,21 +294,44 @@ def close_summary_windows(
     x11_module: Any = x11,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
+    exclude_window_ids: Iterable[int] = (),
 ) -> int:
-    """关闭标题匹配「统计/直播详情/直播结束」的钉钉窗口，返回确认关闭数。"""
+    """关闭标题匹配「统计/直播详情/直播结束」的钉钉窗口，返回确认关闭数。
+
+    ``exclude_window_ids`` 用于排除主窗口；标题带播放文件扩展名的窗口一律跳过。
+    枚举、关闭与复核的 X 异常只记 WARNING，不影响后续扫描。
+    """
+    excluded = set(exclude_window_ids)
+    try:
+        windows = x11_module.list_dingtalk_windows()
+    except Exception:
+        LOGGER.warning("枚举钉钉窗口失败，跳过概览窗口清理", exc_info=True)
+        return 0
     targets = [
         window
-        for window in x11_module.list_dingtalk_windows()
-        if SUMMARY_TITLE_PATTERN.search(window.title)
+        for window in windows
+        if window.window_id not in excluded
+        and not REPLAY_TITLE_PATTERN.search(window.title)
+        and SUMMARY_TITLE_PATTERN.search(window.title)
     ]
     closed = 0
     for window in targets:
-        if not x11_module.close_window(window):
+        try:
+            supported = x11_module.close_window(window)
+        except Exception:
+            LOGGER.warning("关闭概览窗口失败: %s", window.title, exc_info=True)
+            continue
+        if not supported:
             LOGGER.warning("概览窗口不支持关闭协议，保持原样: %s", window.title)
             continue
         deadline = monotonic() + timeout
         while True:
-            if not x11_module.window_exists(window.window_id):
+            try:
+                exists = x11_module.window_exists(window.window_id)
+            except Exception:
+                LOGGER.warning("复核概览窗口状态失败: %s", window.title, exc_info=True)
+                break
+            if not exists:
                 closed += 1
                 LOGGER.info("已关闭概览窗口: %s", window.title)
                 break

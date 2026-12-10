@@ -6,6 +6,8 @@ import json
 import threading
 from pathlib import Path
 
+import pytest
+
 from dingtalk_live_recorder.linux.state import (
     STATE_FILENAME,
     BackfillState,
@@ -113,3 +115,81 @@ def test_is_done_requires_readable_output(tmp_path: Path) -> None:
     broken = BackfillState(tmp_path, probe=lambda path: False)
     assert not broken.is_done(key)
     assert broken.status(key) == "pending"
+
+
+@pytest.mark.parametrize(
+    ("case", "entry_file", "own_names", "foreign_names"),
+    [
+        (
+            "前缀更长的其他条目",
+            "A.mp4",
+            (
+                "群_回放_A_20261210_120000.part.mkv",
+                "群_回放_A_20261210_120000.part.mkv.ffmpeg.log",
+            ),
+            ("群_回放_A_B_20261210_120000.part.mkv",),
+        ),
+        (
+            "glob 字符不扩展",
+            "A[1].mp4",
+            ("群_回放_A[1]_20261210_120000.part.mkv",),
+            ("群_回放_A1_20261210_120000.part.mkv",),
+        ),
+        (
+            "缺时间戳的残片保留",
+            "B.mp4",
+            (),
+            (
+                "群_回放_B_.part.mkv",
+                "群_回放_B_额外_20261210_120000.part.mkv",
+            ),
+        ),
+    ],
+)
+def test_clean_partials_only_removes_exact_entry_leftovers(
+    tmp_path: Path,
+    case: str,
+    entry_file: str,
+    own_names: tuple[str, ...],
+    foreign_names: tuple[str, ...],
+) -> None:
+    state = make_state(tmp_path)
+    key = state.key("群", entry_file)
+    for name in own_names + foreign_names:
+        (tmp_path / name).write_bytes(b"partial")
+
+    removed = state.clean_partials(key)
+
+    assert removed == len(own_names), case
+    for name in own_names:
+        assert not (tmp_path / name).exists(), case
+    for name in foreign_names:
+        assert (tmp_path / name).exists(), case
+
+
+@pytest.mark.parametrize(
+    ("case", "content"),
+    [
+        ("非视频内容", b"not video"),
+        ("非 MKV 内容", b"fake mkv"),
+    ],
+)
+def test_is_done_without_ffprobe_never_trusts_file_size(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    content: bytes,
+) -> None:
+    from dingtalk_live_recorder.linux import state as state_module
+
+    output = tmp_path / "bad.mkv"
+    output.write_bytes(content)
+    state = BackfillState(tmp_path)
+    key = state.key("群", "a.mp4")
+    state.mark(key, "done", output=output)
+    monkeypatch.setattr(state_module.shutil, "which", lambda name: None)
+
+    assert not state.is_done(key), case
+
+    reloaded = BackfillState(tmp_path)
+    assert reloaded.status(key) == "pending", case

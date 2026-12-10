@@ -372,6 +372,26 @@ def test_explicit_audio_source_is_not_probed(
     assert result.exists()
 
 
+def test_ctrl_c_finalizes_file_then_propagates_interrupt(
+    tmp_path: Path, window_stub, fake_popen, verified
+) -> None:
+    def stopped_by_ctrl_c() -> bool:
+        raise KeyboardInterrupt
+
+    live_recorder = _make_recorder(tmp_path)
+
+    with pytest.raises(KeyboardInterrupt):
+        live_recorder.record(WINDOW, "公司群", stop=stopped_by_ctrl_c)
+
+    process = fake_popen[0]
+    assert process.signals == [signal.SIGINT]
+    assert process.wait_timeouts == [recorder.FFMPEG_STOP_TIMEOUT_SECONDS]
+    finals = [path for path in tmp_path.glob("*.mkv") if ".part.mkv" not in path.name]
+    assert len(finals) == 1
+    assert not list(tmp_path.glob("*.part.mkv"))
+    assert not list(tmp_path.glob("*.ffmpeg.log"))
+
+
 def test_unexpected_error_still_stops_ffmpeg(tmp_path: Path, window_stub, fake_popen) -> None:
     def failing_stop() -> bool:
         raise RuntimeError("会话层异常")

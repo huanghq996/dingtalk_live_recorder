@@ -355,6 +355,41 @@ def test_recording_failure_marks_failed_and_continues(
     assert any("成功=2, 跳过=0, 失败=1" in record.getMessage() for record in caplog.records)
 
 
+def test_ctrl_c_keeps_entry_recoverable_without_marking_done(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(["第一集.mp4", "第二集.mp4"])
+
+    class InterruptingRecorder(FakeRecorder):
+        def record(
+            self,
+            window: x11.WindowInfo,
+            group_name: str,
+            *,
+            stop=None,
+            output_stem: str | None = None,
+        ) -> Path:
+            self.calls.append((window.window_id, group_name, output_stem or group_name))
+            raise KeyboardInterrupt
+
+    output_dir = tmp_path / "recordings"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    recorder = InterruptingRecorder(output_dir)
+    backfill, _recorder, state = make_backfill(ui, tmp_path, recorder=recorder)
+    key = state.key(GROUP, "第一集.mp4")
+
+    with pytest.raises(KeyboardInterrupt):
+        backfill.run()
+
+    assert state.status(key) == "recording"
+    assert state.status(state.key(GROUP, "第二集.mp4")) is None
+    assert ui.opened and sorted(ui.closed) == sorted(ui.opened)
+
+    recovered = make_state(output_dir)
+
+    assert recovered.status(key) == "pending"
+
+
 def test_missing_folder_raises_without_clicking_files_or_touching_state(
     tmp_path: Path,
 ) -> None:

@@ -369,6 +369,7 @@ class LinuxLiveRecorder:
         detector = open_end_detector()
         process: subprocess.Popen | None = None
         resize_error: WindowResizedError | None = None
+        interrupted = False
         try:
             with log_path.open("wb") as log_handle:
                 process = subprocess.Popen(
@@ -383,6 +384,7 @@ class LinuxLiveRecorder:
                 try:
                     reason = self._monitor(window, process, stop, initial_geometry, detector)
                 except KeyboardInterrupt:
+                    interrupted = True
                     reason = "收到 Ctrl+C，手动停止录制"
                 except WindowResizedError as error:
                     resize_error = error
@@ -416,6 +418,9 @@ class LinuxLiveRecorder:
             detail["format"]["duration"],
             detail["format"]["size"],
         )
+        if interrupted:
+            LOGGER.info("收到 Ctrl+C，录制已收尾，通知上层退出: group=%s", group_name)
+            raise KeyboardInterrupt
         return final_path
 
     def close(self) -> None:

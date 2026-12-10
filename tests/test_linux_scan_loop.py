@@ -330,11 +330,166 @@ def test_close_summary_windows_warns_on_timeout(logging_capture) -> None:
     )
 
 
+class SummaryFakeX11:
+    """概览窗清理用假 X 后端，可分别注入枚举/关闭/复核异常。"""
+
+    def __init__(
+        self,
+        windows: list[x11.WindowInfo],
+        *,
+        close_error: Exception | None = None,
+        list_error: Exception | None = None,
+        exists_error: Exception | None = None,
+        keep_after_close: bool = False,
+    ) -> None:
+        self.windows = list(windows)
+        self.close_error = close_error
+        self.list_error = list_error
+        self.exists_error = exists_error
+        self.keep_after_close = keep_after_close
+        self.requested: list[int] = []
+
+    def list_dingtalk_windows(self) -> list[x11.WindowInfo]:
+        if self.list_error is not None:
+            raise self.list_error
+        return list(self.windows)
+
+    def close_window(self, target: x11.WindowInfo) -> bool:
+        self.requested.append(target.window_id)
+        if self.close_error is not None:
+            raise self.close_error
+        if not self.keep_after_close:
+            self.windows = [w for w in self.windows if w.window_id != target.window_id]
+        return True
+
+    def window_exists(self, window_id: int) -> bool:
+        if self.exists_error is not None:
+            raise self.exists_error
+        return any(w.window_id == window_id for w in self.windows)
+
+
+@pytest.mark.parametrize(
+    (
+        "case",
+        "windows",
+        "exclude_window_ids",
+        "close_error",
+        "list_error",
+        "exists_error",
+        "keep_after_close",
+        "expected_closed",
+        "expected_requested",
+    ),
+    [
+        pytest.param(
+            "回放窗标题含概览关键词也不关闭",
+            [
+                window(1, MAIN_WINDOW_TITLE),
+                window(2, "统计"),
+                window(3, "2026直播结束.mp4"),
+            ],
+            (),
+            None,
+            None,
+            None,
+            False,
+            1,
+            [2],
+            id="replay-title-with-summary-keyword",
+        ),
+        pytest.param(
+            "排除主窗口 id",
+            [window(7, "直播详情")],
+            (7,),
+            None,
+            None,
+            None,
+            False,
+            0,
+            [],
+            id="exclude-main-window",
+        ),
+        pytest.param(
+            "close_window 抛异常只警告",
+            [window(2, "统计")],
+            (),
+            RuntimeError("窗口已销毁"),
+            None,
+            None,
+            False,
+            0,
+            [2],
+            id="close-raises",
+        ),
+        pytest.param(
+            "枚举窗口抛异常只警告",
+            [window(2, "统计")],
+            (),
+            None,
+            RuntimeError("X 连接失效"),
+            None,
+            False,
+            0,
+            [],
+            id="list-raises",
+        ),
+        pytest.param(
+            "复核抛异常只警告",
+            [window(2, "直播结束")],
+            (),
+            None,
+            None,
+            RuntimeError("X 连接失效"),
+            True,
+            0,
+            [2],
+            id="exists-raises",
+        ),
+    ],
+)
+def test_close_summary_windows_behaviour(
+    logging_capture,
+    case: str,
+    windows: list[x11.WindowInfo],
+    exclude_window_ids: tuple[int, ...],
+    close_error: Exception | None,
+    list_error: Exception | None,
+    exists_error: Exception | None,
+    keep_after_close: bool,
+    expected_closed: int,
+    expected_requested: list[int],
+) -> None:
+    x11_module = SummaryFakeX11(
+        windows,
+        close_error=close_error,
+        list_error=list_error,
+        exists_error=exists_error,
+        keep_after_close=keep_after_close,
+    )
+    clock = FakeClock()
+
+    closed = linux_session.close_summary_windows(
+        x11_module=x11_module,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+        exclude_window_ids=exclude_window_ids,
+    )
+
+    assert closed == expected_closed, case
+    assert x11_module.requested == expected_requested, case
+    if close_error is not None or list_error is not None or exists_error is not None:
+        assert any(
+            record.levelno == logging.WARNING and "概览窗口" in record.getMessage()
+            for record in logging_capture.records
+        ), case
+
+
 class FakeMonitorSession:
     def __init__(self, results: list[linux_session.LiveWindow | None]) -> None:
         self.results = list(results)
         self.scans: list[tuple[str, ...]] = []
         self.closed = 0
+        self.window = window(MAIN_ID)
 
     def scan(self, groups: tuple[str, ...]) -> linux_session.LiveWindow | None:
         self.scans.append(tuple(groups))
@@ -430,6 +585,54 @@ def test_monitor_honours_max_scans_and_sleeps_between_scans(tmp_path: Path) -> N
 
     assert len(session.scans) == 3
     assert sleeps == [config.scan_interval_seconds, config.scan_interval_seconds]
+
+
+def test_monitor_default_summary_close_excludes_main_window(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = make_config(tmp_path)
+    session = FakeMonitorSession([live_window()])
+    captured: list[dict] = []
+
+    def fake_close(**kwargs) -> int:
+        captured.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(linux_app, "close_summary_windows", fake_close)
+
+    linux_app.run_linux_monitor(
+        config,
+        session,
+        FakeRecorder(),
+        sleep=lambda seconds: None,
+        max_scans=1,
+    )
+
+    assert captured == [{"exclude_window_ids": (MAIN_ID,)}]
+
+
+def test_monitor_propagates_keyboard_interrupt_after_closing_summary(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+    session = FakeMonitorSession([live_window()])
+    closes: list[int] = []
+
+    class InterruptingRecorder:
+        def record(self, target: x11.WindowInfo, group_name: str) -> None:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        linux_app.run_linux_monitor(
+            config,
+            session,
+            InterruptingRecorder(),
+            sleep=lambda seconds: None,
+            max_scans=1,
+            close_summary=lambda: closes.append(1),
+        )
+
+    assert closes == [1]
 
 
 def _write_valid_config(tmp_path: Path) -> Path:

@@ -10,6 +10,7 @@ import logging
 import sys
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -47,8 +48,16 @@ def run_linux_monitor(
     *,
     sleep: Callable[[float], None] = time.sleep,
     max_scans: int | None = None,
-    close_summary: Callable[[], int | None] = close_summary_windows,
+    close_summary: Callable[[], int | None] | None = None,
 ) -> None:
+    if close_summary is None:
+        main_window = getattr(session, "window", None)
+        exclude_window_ids = (
+            (main_window.window_id,) if main_window is not None else ()
+        )
+        close_summary = partial(
+            close_summary_windows, exclude_window_ids=exclude_window_ids
+        )
     scan_count = 0
     while True:
         LOGGER.info(
