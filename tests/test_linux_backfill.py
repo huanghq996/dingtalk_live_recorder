@@ -82,6 +82,7 @@ class FakeUi:
         icon_clickable: bool = True,
         tabs_present: bool = True,
         progress_texts: list[str | None] | None = None,
+        progress_texts_after_reopen: list[str | None] | None = None,
     ) -> None:
         self.window = x11.WindowInfo(MAIN_ID, MAIN_TITLE, 0, 0, 1022, 640, True)
         self.root_files = list(files)
@@ -99,6 +100,11 @@ class FakeUi:
             list(progress_texts)
             if progress_texts is not None
             else ["00:01 / 30:08"]
+        )
+        self.progress_texts_after_reopen = (
+            list(progress_texts_after_reopen)
+            if progress_texts_after_reopen is not None
+            else None
         )
         self._progress_calls: dict[int, int] = {}
         self.drawer: x11.WindowInfo | None = None
@@ -200,7 +206,14 @@ class FakeUi:
     def _playback_progress(self, window_id: int) -> list[OcrItem]:
         index = self._progress_calls.get(window_id, 0)
         self._progress_calls[window_id] = index + 1
-        text = self.progress_texts[min(index, len(self.progress_texts) - 1)]
+        texts = self.progress_texts
+        if (
+            self.progress_texts_after_reopen is not None
+            and self.opened
+            and window_id != self.opened[0]
+        ):
+            texts = self.progress_texts_after_reopen
+        text = texts[min(index, len(texts) - 1)]
         return [OcrItem(text, (18, 920, 250, 30))] if text else []
 
     # -- 抽屉与文件状态 -----------------------------------------------------
@@ -804,7 +817,7 @@ def test_days_zero_does_not_parse_or_drop_files(tmp_path: Path) -> None:
     assert len(recorder.calls) == 2
 
 
-def test_reuses_matching_playback_window_without_closing_it(
+def test_preexisting_matching_window_is_ignored_and_new_one_opened(
     tmp_path: Path,
 ) -> None:
     ui = FakeUi(["第一集.mp4"])
@@ -816,16 +829,19 @@ def test_reuses_matching_playback_window_without_closing_it(
     results = backfill.run()
 
     assert [item.status for item in results] == ["done"]
-    assert recorder.calls[0][0] == existing.window_id
+    assert len(ui.opened) == 1
+    assert recorder.calls[0][0] == ui.opened[0]
+    assert recorder.calls[0][0] != existing.window_id
     assert existing.window_id not in ui.closed
     assert existing.window_id in ui.windows
+    assert not [click for click in ui.clicks if click[0] == existing.window_id]
     assert state.status(state.key(GROUP, "第一集.mp4")) == "done"
 
 
 # -- 回放起始位置与完整性护栏 -----------------------------------------------
 
 
-def test_playback_seeks_to_start_when_initial_position_at_end(
+def test_playback_clicks_replay_button_when_initial_position_at_end(
     tmp_path: Path,
 ) -> None:
     ui = FakeUi(
@@ -838,11 +854,52 @@ def test_playback_seeks_to_start_when_initial_position_at_end(
 
     assert [item.status for item in results] == ["done"]
     assert len(recorder.calls) == 1
-    assert ui.clicks[-1] == (ui.opened[0], 20, 890)
+    assert recorder.calls[0][0] == ui.opened[0]
+    assert ui.clicks[-1] == (ui.opened[0], 544, 935)
     assert state.status(state.key(GROUP, "第一集.mp4")) == "done"
 
 
-def test_playback_seek_retries_three_times_then_fails(
+def test_playback_seeks_when_initial_position_in_middle(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(
+        ["第一集.mp4"],
+        progress_texts=["00:10 / 30:08", "00:01 / 30:08"],
+    )
+    backfill, recorder, state = make_backfill(ui, tmp_path)
+
+    results = backfill.run()
+
+    assert [item.status for item in results] == ["done"]
+    assert len(recorder.calls) == 1
+    assert ui.clicks[-1] == (ui.opened[0], 20, 890)
+
+
+def test_playback_reopens_once_when_replay_does_not_recover(
+    tmp_path: Path,
+) -> None:
+    ui = FakeUi(
+        ["第一集.mp4"],
+        progress_texts=["00:00 / 00:00", "30:08 / 30:08"],
+        progress_texts_after_reopen=["00:01 / 30:08"],
+    )
+    backfill, recorder, state = make_backfill(ui, tmp_path)
+
+    results = backfill.run()
+
+    assert [item.status for item in results] == ["done"]
+    assert len(ui.opened) == 2
+    assert recorder.calls[0][0] == ui.opened[1]
+    assert ui.closed == [ui.opened[0], ui.opened[1]]
+    assert [
+        click
+        for click in ui.clicks
+        if click[0] == ui.opened[0] and click[1:] == (544, 935)
+    ]
+    assert state.status(state.key(GROUP, "第一集.mp4")) == "done"
+
+
+def test_playback_reopens_once_then_fails_when_still_at_end(
     tmp_path: Path,
 ) -> None:
     ui = FakeUi(
@@ -857,8 +914,13 @@ def test_playback_seek_retries_three_times_then_fails(
     assert [item.status for item in results] == ["failed"]
     assert "无法确认回放起始位置" in results[0].error
     assert recorder.calls == []
-    playback_clicks = [click for click in ui.clicks if click[0] == ui.opened[0]]
-    assert playback_clicks == [(ui.opened[0], 20, 890)] * 3
+    assert len(ui.opened) == 2
+    assert ui.closed == [ui.opened[0], ui.opened[1]]
+    playback_clicks = [click for click in ui.clicks if click[0] in ui.opened]
+    assert playback_clicks == [
+        (ui.opened[0], 544, 935),
+        (ui.opened[1], 544, 935),
+    ]
     entry = state.entry(key)
     assert entry["status"] == "failed"
     assert "无法确认回放起始位置" in entry["error"]

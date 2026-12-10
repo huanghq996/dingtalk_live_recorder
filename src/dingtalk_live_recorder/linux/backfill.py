@@ -9,7 +9,7 @@
 
 只通过注入的 ``x11_module``/``ocr``/``recorder`` 碰外部系统；测试用假实现即可
 覆盖导航、去重、结束判定与失败续跑，不需要真实钉钉窗口，也不对用户窗口做写操作
-（只关闭自己点开的播放窗口）。
+（只点击、关闭本次自己打开的播放窗口；运行前已存在的同名回放窗口一律忽略）。
 """
 
 from __future__ import annotations
@@ -59,8 +59,9 @@ PLAYBACK_PROGRESS_ROI_HEIGHT = 140
 PLAYBACK_END_GRACE_SECONDS = 120
 PLAYBACK_START_TIMEOUT_SECONDS = 3.0
 PLAYBACK_START_MAX_SECONDS = 5
-PLAYBACK_START_SEEK_ATTEMPTS = 3
-PLAYBACK_START_SEEK_SETTLE_SECONDS = 0.5
+PLAYBACK_ACTION_SETTLE_SECONDS = 0.5
+PLAYBACK_REPLAY_X_RATIO = 0.40
+PLAYBACK_REPLAY_Y_RATIO = 0.927
 PLAYBACK_PROGRESS_BAR_X_RATIO = 0.015
 PLAYBACK_PROGRESS_BAR_Y_RATIO = 0.927
 PLAYBACK_PROGRESS_BAR_OFFSET_PX = 30
@@ -331,7 +332,7 @@ class ReplayBackfill:
         )
         self._drawer: x11.WindowInfo | None = None
         self._warned_dates: set[str] = set()
-        self._reused_playback: set[int] = set()
+        self._owned_playbacks: set[int] = set()
 
     # -- 主流程 -------------------------------------------------------------
 
@@ -661,7 +662,7 @@ class ReplayBackfill:
         playback: x11.WindowInfo | None = None
         try:
             playback = self._open_item(item)
-            total_seconds = self._ensure_playback_start(playback)
+            playback, total_seconds = self._ensure_playback_start(item, playback)
             detector = PlaybackEndDetector(
                 playback,
                 self._ocr,
@@ -693,44 +694,83 @@ class ReplayBackfill:
         finally:
             if (
                 playback is not None
-                and playback.window_id not in self._reused_playback
+                and playback.window_id in self._owned_playbacks
             ):
                 self._close_playback(playback)
 
-    def _ensure_playback_start(self, playback: x11.WindowInfo) -> int:
-        """确认回放从开头附近播放，必要时点击进度条左端；失败抛错。"""
-        progress: PlaybackProgress | None = None
-        for attempt in range(PLAYBACK_START_SEEK_ATTEMPTS + 1):
-            progress = self._wait_for_playback_progress(playback)
-            if (
-                progress is not None
-                and progress.total > 0
-                and progress.current <= PLAYBACK_START_MAX_SECONDS
-            ):
-                LOGGER.info(
-                    "回放起始位置确认: %d/%d 秒: %s",
-                    progress.current,
-                    progress.total,
-                    playback.title,
-                )
-                return progress.total
-            if progress is None or progress.total <= 0:
-                LOGGER.warning(
-                    "%s 秒内未读到有效总时长: %s",
-                    PLAYBACK_START_TIMEOUT_SECONDS,
-                    playback.title,
-                )
-            else:
-                LOGGER.warning(
-                    "回放未从开头播放(%d/%d 秒)，点击进度条左端: %s",
-                    progress.current,
-                    progress.total,
-                    playback.title,
-                )
-            if attempt >= PLAYBACK_START_SEEK_ATTEMPTS:
-                break
-            self._seek_playback_start(playback, progress)
+    def _ensure_playback_start(
+        self,
+        item: ReplayItem,
+        playback: x11.WindowInfo,
+    ) -> tuple[x11.WindowInfo, int]:
+        """确认回放从开头附近播放；失败时关闭并重开一次，仍失败抛错。"""
+        total = self._confirm_playback_start(playback)
+        if total is not None:
+            return playback, total
+        LOGGER.warning("回放仍无法从开头播放，关闭后重新打开: %s", playback.title)
+        self._close_playback(playback)
+        playback = self._open_item(item)
+        total = self._confirm_playback_start(playback)
+        if total is not None:
+            return playback, total
+        self._close_playback(playback)
         raise BackfillError("无法确认回放起始位置")
+
+    @staticmethod
+    def _at_playback_start(progress: PlaybackProgress | None) -> bool:
+        return (
+            progress is not None
+            and progress.total > 0
+            and progress.current <= PLAYBACK_START_MAX_SECONDS
+        )
+
+    def _confirm_playback_start(
+        self,
+        playback: x11.WindowInfo,
+    ) -> int | None:
+        """确认当前播放窗口从开头播放；尝试一次恢复，仍不行返回 None。"""
+        progress = self._wait_for_playback_progress(playback)
+        if self._at_playback_start(progress):
+            LOGGER.info(
+                "回放起始位置确认: %d/%d 秒: %s",
+                progress.current,
+                progress.total,
+                playback.title,
+            )
+            return progress.total
+        if progress is None or progress.total <= 0:
+            LOGGER.warning(
+                "%s 秒内未读到有效总时长: %s",
+                PLAYBACK_START_TIMEOUT_SECONDS,
+                playback.title,
+            )
+            return None
+        if progress.current > 0 and progress.current >= progress.total:
+            LOGGER.warning(
+                "回放停在结尾(%d/%d 秒)，点击播放按钮尝试重播: %s",
+                progress.current,
+                progress.total,
+                playback.title,
+            )
+            self._replay_playback(playback, progress)
+        else:
+            LOGGER.warning(
+                "回放未从开头播放(%d/%d 秒)，点击进度条左端: %s",
+                progress.current,
+                progress.total,
+                playback.title,
+            )
+            self._seek_playback_start(playback, progress)
+        progress = self._wait_for_playback_progress(playback)
+        if self._at_playback_start(progress):
+            LOGGER.info(
+                "回放起始位置确认: %d/%d 秒: %s",
+                progress.current,
+                progress.total,
+                playback.title,
+            )
+            return progress.total
+        return None
 
     def _wait_for_playback_progress(
         self,
@@ -748,6 +788,23 @@ class ReplayBackfill:
                 return last
             self._sleep(self._poll_interval)
 
+    def _replay_playback(
+        self,
+        playback: x11.WindowInfo,
+        progress: PlaybackProgress,
+    ) -> None:
+        """点击播放器底部控制区中左区域的播放/重播按钮。"""
+        x = round(playback.width * PLAYBACK_REPLAY_X_RATIO)
+        if progress.box is not None:
+            y = progress.box[1] + progress.box[3] // 2
+        else:
+            y = round(playback.height * PLAYBACK_REPLAY_Y_RATIO)
+        x = min(max(x, 0), max(0, playback.width - 1))
+        y = min(max(y, 0), max(0, playback.height - 1))
+        LOGGER.info("点击播放/重播按钮: (%d, %d)", x, y)
+        self._x11.click(playback, x, y)
+        self._sleep(PLAYBACK_ACTION_SETTLE_SECONDS)
+
     def _seek_playback_start(
         self,
         playback: x11.WindowInfo,
@@ -762,7 +819,7 @@ class ReplayBackfill:
         y = min(max(y, 0), max(0, playback.height - 1))
         LOGGER.info("点击进度条左端回到开头: (%d, %d)", x, y)
         self._x11.click(playback, x, y)
-        self._sleep(PLAYBACK_START_SEEK_SETTLE_SECONDS)
+        self._sleep(PLAYBACK_ACTION_SETTLE_SECONDS)
 
     def _check_recorded_duration(
         self,
@@ -792,9 +849,10 @@ class ReplayBackfill:
                 continue
             if self._drawer is not None and window.window_id == self._drawer.window_id:
                 continue
+            if window.window_id not in self._owned_playbacks:
+                continue
             if window.title.strip().lower() == item.file_name.lower():
-                LOGGER.info("复用已打开的回放播放窗口: %s", window.title)
-                self._reused_playback.add(window.window_id)
+                LOGGER.info("复用本次已打开的回放播放窗口: %s", window.title)
                 return window
         if self._drawer is None:
             raise BackfillPageError("群文件抽屉不可用")
@@ -815,6 +873,7 @@ class ReplayBackfill:
                     continue
                 if window.title.strip().lower().endswith(MP4_SUFFIX):
                     LOGGER.info("已打开回放播放窗口: %s", window.title)
+                    self._owned_playbacks.add(window.window_id)
                     return window
             self._sleep(self._poll_interval)
         raise BackfillPageError(f"等待回放播放窗口超时: {item.file_name}")
@@ -844,6 +903,8 @@ class ReplayBackfill:
                 self._sleep(PLAYBACK_CLOSE_POLL_INTERVAL_SECONDS)
         except Exception:
             LOGGER.warning("关闭播放窗口失败: %s", playback.title, exc_info=True)
+        finally:
+            self._owned_playbacks.discard(playback.window_id)
 
     # -- 汇总 ---------------------------------------------------------------
 
