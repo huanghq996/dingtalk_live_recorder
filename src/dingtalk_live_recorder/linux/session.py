@@ -93,6 +93,11 @@ class LinuxDingTalkSession:
     def window(self) -> x11.WindowInfo:
         return self._window
 
+    @property
+    def ocr(self) -> Any:
+        """供回放补录复用的 OCR 实例。"""
+        return self._ocr
+
     @classmethod
     def open(cls, config: LinuxConfig) -> "LinuxDingTalkSession":
         ocr = None

@@ -1,6 +1,9 @@
 # 钉钉群直播自动录制器
 
-Windows 下的钉钉群直播监控与自动录制项目。程序启动后会自动连接或启动钉钉，按照配置的群聊优先级扫描直播状态，并在发现直播后开始录制。
+钉钉群直播监控与自动录制项目，支持 Windows 与 Linux（X11/XWayland）原生运行。程序启动后会自动连接或启动钉钉，按照配置的群聊优先级扫描直播状态，并在发现直播后开始录制。
+
+- Windows：沿用原实现（Win32 + MaaFramework Win32Controller + WASAPI 回环），行为未改动。
+- Linux：原生 X11/XWayland 窗口控制 + MaaFramework OCR + `ffmpeg` 的 `x11grab`/Pulse 混音录制，另支持群文件历史回放批量补录。
 
 ## 功能
 
@@ -15,7 +18,142 @@ Windows 下的钉钉群直播监控与自动录制项目。程序启动后会自
 - 日志按天轮转，并根据配置清理过期日志。
 - 使用 WASAPI 回环录制系统播放声音，不录制麦克风。
 
-## 环境要求
+## Linux（X11/XWayland）
+
+Linux 使用独立实现（`src/dingtalk_live_recorder/linux/`），不导入任何 Windows 专用依赖：窗口控制走 X11，OCR 沿用仓库内 `assets/resource/model/ocr` 模型，录制由 `ffmpeg` 直接抓取窗口画面与 Pulse monitor 音源。
+
+### 环境要求
+
+- Ubuntu（本机验证环境为 GNOME + XWayland，`DISPLAY=:0`），钉钉以 X11 窗口存在，`WM_CLASS=com.alibabainc.dingtalk`，主窗口标题 `钉钉`。
+- 钉钉 Linux 客户端 `com.alibabainc.dingtalk` 9.0.0，已登录，主窗口未被最小化。
+- `ffmpeg`、`ffprobe` 已加入 `PATH`。
+- PipeWire 或 PulseAudio 正在运行，且存在可采集的 monitor 音源（本机只有 `auto_null.monitor`，没有物理声卡）。
+- Python 3.12–3.14，[uv](https://docs.astral.sh/uv/)。
+
+检查环境：
+
+```bash
+uv --version
+ffmpeg -version | head -1
+ffprobe -version | head -1
+python3 --version
+echo "$DISPLAY"
+pactl get-default-sink || echo "无默认 sink（仅 PipeWire 虚拟输出时正常）"
+```
+
+### 安装
+
+```bash
+cd /path/to/dingtalk_live_recorder
+uv sync
+```
+
+`pyaudiowpatch` 是 Windows 专用的 WASAPI 依赖，在 `pyproject.toml` 中以 `sys_platform == 'win32'` 标记，Linux 上不会安装，也不会被导入。其余依赖（`maafw`、`python-xlib`、`pyyaml`）在 Linux 上有可用轮子。
+
+### 配置
+
+Linux 使用 `config.yaml` 中可选的 `linux` 段；缺少该段时全部取默认值，旧配置无需改动。
+
+<!-- linux-config:start -->
+```yaml
+linux:
+  display: ""                 # 空 = 继承 DISPLAY 环境变量
+  audio_source: auto          # auto: 依次尝试 auto_null.monitor、默认 sink 的 monitor
+  replay:
+    enabled: false            # 回放补录总开关；--backfill 要求为 true
+    group: ""                 # 补录群名，enabled 时必须填写且必须在 target_groups 中
+    folder: ""                # 群文件面板里的文件夹名；空 = 当前根列表
+    name_pattern: ""          # 对文件名做 re.search 过滤；空 = 全部 .mp4
+    max_recordings_per_run: 0 # 单次补录条数上限；0 = 不限
+    end_idle_seconds: 10      # 播放进度无变化的判定秒数；enabled 时不得小于 3
+```
+<!-- linux-config:end -->
+
+| 键 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `linux.display` | 字符串 | `""` | X11 DISPLAY；留空继承环境变量。 |
+| `linux.audio_source` | 非空字符串 | `auto` | `auto` 时依次探测 `auto_null.monitor` 与默认 sink 的 `.monitor`；也可写死音源名。 |
+| `linux.replay.enabled` | 布尔 | `false` | 回放补录开关；`--backfill` 模式要求为 `true`。 |
+| `linux.replay.group` | 字符串 | `""` | 补录目标群，必须出现在 `target_groups` 中。 |
+| `linux.replay.folder` | 字符串 | `""` | 文件面板子文件夹名，空表示根列表。 |
+| `linux.replay.name_pattern` | 字符串 | `""` | 正则，作用于文件名；必须能编译。 |
+| `linux.replay.max_recordings_per_run` | 整数 | `0` | 单次补录处理上限，`0` 不限。 |
+| `linux.replay.end_idle_seconds` | 整数 | `10` | 播放进度连续无变化多少秒判定回放结束，不得小于 `3`。 |
+
+校验规则：`linux` 必须是映射；`audio_source` 不能为空；`replay.enabled` 为真时 `group` 必填且在 `target_groups` 中、`max_recordings_per_run >= 0`、`end_idle_seconds >= 3`、`name_pattern` 必须能编译；不满足时按配置错误退出码 `2` 退出。
+
+### 运行
+
+监控模式（默认，与 Windows 主流程等价）：
+
+```bash
+uv run python -m dingtalk_live_recorder
+```
+
+回放批量补录模式：
+
+```bash
+uv run python -m dingtalk_live_recorder --backfill
+```
+
+查看帮助（包含模式与退出口径）：
+
+```bash
+uv run python -m dingtalk_live_recorder --help
+```
+
+Linux 下请使用 `python -m` 形式；`start-recorder.ps1` / `stop-recorder.ps1` 仅适用于 Windows。
+
+Linux 监控流程：聚焦钉钉主窗口 → 在会话列表里按 `target_groups` 顺序找「正在直播」横幅 → 点击进入直播窗口（最多等 10 秒）→ 直播窗口消失或每 2 秒 OCR 命中「直播已结束」后停止 → 关闭直播统计/结束类窗口（失败只记警告）→ 恢复定时扫描。某群「人数已满」或本次进入超时只跳过该群，循环继续。
+
+回放补录流程：进群 → 打开 `文件` 页签 → 必要时进入 `replay.folder` → 从上到下收集 `.mp4` → 逐条打开回放窗口录制 → 按下文「录制文件」命名并校验 → 滚回列表继续。已完成的条目不重复录制，中断后再次执行会跳过 `done` 条目。
+
+### 日志
+
+日志位置与 Windows 相同：默认 `logs/dingtalk-live-recorder.log`（相对 `config.yaml` 所在目录，可用 `log.directory` 覆盖），每天轮转并按 `log.retention_days` 清理过期文件。启动、扫描决策、人数已满跳过、补录每条结果与录制校验结论都写在日志里。
+
+### 录制文件
+
+- 直播：`<群名>_YYYYMMDD_HHMMSS.mkv`，例如 `小品种_20261210_133651.mkv`。
+- 补录：`<群名>_回放_<文件名去扩展名>_YYYYMMDD_HHMMSS.mkv`。
+- 文件名中的 `< > : " / \ | ? *` 与首尾空格、点会被替换或去除；空结果回退为「直播」。
+- 启动时先写 `*.part.mkv`，`ffprobe` 校验通过后才去掉 `.part`；校验失败保留 `*.part.mkv` 与 `*.part.mkv.ffmpeg.log` 供排查。
+- 补录状态文件：`<output_dir>/.linux-backfill-state.json`（去重键为 `群名|文件名`）。
+- 录制参数：H.264（`libx264`/`h264_nvenc`）、1280×720、30 FPS、AAC 128 kbps/48 kHz，音频经 `loudnorm`；配置含义与 Windows 一致。
+
+### 退出码
+
+与下文「退出码」表一致：`0` 正常停止/Ctrl+C，`1` 未预期运行错误，`2` 配置或目录错误，`3` 钉钉窗口/OCR 初始化失败，`4` 配置的群聊全部无法识别。Linux 额外约定：
+
+- 单个群「人数已满」「直播窗口超时」「未识别」只影响该轮该群，不退出。
+- 单条补录失败记为 `failed` 后继续下一条；文件面板不可用等整批不可继续的情况返回 `1`。
+- 录制校验失败、概览窗口关闭失败只记 ERROR/WARNING，不改变退出码。
+
+### 常见问题
+
+**找不到钉钉窗口（退出码 3）**：确认钉钉正在运行、主窗口标题是 `钉钉`、窗口未被最小化；`echo "$DISPLAY"` 与进程环境的 DISPLAY 一致，必要时在 `linux.display` 固定。
+
+**OCR 识别不到群名/页签**：目标群必须出现在当前可见会话列表；钉钉界面缩放或主题变化、窗口被其他窗口遮挡都会影响识别。Linux 适配不要求「消息」与「未读」同时出现，只识别到 `未读N` 也能定位列表。
+
+**录制没有声音**：确认 PipeWire/Pulse 有 monitor 源（`pactl list short sources` 里有 `.monitor`），钉钉应用音量不为 0。`audio_source: auto` 会依次探测 `auto_null.monitor` 与默认 sink 的 monitor，全部失败时报「没有可用的系统音频源」并保留 `.part.mkv`。
+
+**进入直播间提示人数已满**：属于预期行为，日志记录 `人数已满` 后跳过该群，本轮与后续循环继续扫描其他群。该文案按「人数已满」子串匹配，未在现场环境复现（见下节）。
+
+## 已知限制与证据边界（Linux）
+
+以下限制直接影响可用性，均有明确证据或明确未验证，请按实际现象使用；不要把未复现场景当成已通过。
+
+- **真实直播未在本机复现**：本仓库的自动化验证只覆盖窗口枚举、截图、mux、`ffprobe` 校验、状态恢复与扫描决策；真正接入一场直播的整链路需要用户在场，按 [docs/linux-smoke.md](docs/linux-smoke.md) 手工执行并记录结果。
+- **「人数已满」未复现**：检测按「人数已满」子串实现，弹窗形态与文案未取证；命中后只跳过该群。若实际文案不同，需要在 `ui.py` 调整匹配词（当前未提供配置开关）。
+- **直播结束概览窗未复现**：关闭逻辑按标题匹配 `统计|直播详情|直播结束`，真实窗口标题未知；失败只记警告，可能残留窗口影响后续扫描。
+- **整批回放补录未跑通**：单条打开/录制/去重/断点恢复由测试覆盖，文件列表滚动与连续多条的实际耗时未验证。
+- **XWayland 遮挡/最小化限制**：窗口截图依赖合成器提供窗口内容；窗口被完全遮挡或被最小化时不保证截到正确画面，录制前需要聚焦并保持窗口可见。录制过程中窗口尺寸变化会判为失败并保留 `.part.mkv`。
+- **录制时长等于回放时长**：补录按实时播放录制，34 分钟回放就要跑 34 分钟，批量补录耗时随条数线性增长；用状态文件分批续跑，不要指望倍速。
+- **Windows 行为未改动**：Linux 代码只新增 `linux/` 包与平台分派，`dingtalk.py`/`recorder.py` 的 Windows 路径和 PowerShell 脚本保持不变；Windows 上仍用 `uv run pytest` 验证回归（见「测试」），不要用 Linux 的验证结果代替 Windows 验证。
+
+## 环境要求（Windows）
+
+以下为 Windows 说明；Linux 见上一节。
 
 - Windows 10 或 Windows 11。
 - Python 3.12～3.14。
@@ -32,7 +170,7 @@ ffmpeg -version
 ffprobe -version
 ```
 
-## 安装依赖
+## 安装依赖（Windows）
 
 进入项目目录：
 
@@ -43,7 +181,7 @@ uv sync
 
 `uv` 会根据 `pyproject.toml` 和 `uv.lock` 创建 `.venv` 并安装锁定版本的依赖。
 
-## 配置
+## 配置（Windows）
 
 程序读取项目根目录下的 `config.yaml`：
 
@@ -133,7 +271,7 @@ target_groups:
 
 日志每天轮转。程序启动时也会删除超过 `log.retention_days` 天的历史轮转日志。
 
-## 运行
+## 运行（Windows）
 
 ```powershell
 cd D:\workspace\huanghq\dingtalk_live_recorder
@@ -179,7 +317,7 @@ powershell -ExecutionPolicy Bypass -File .\stop-recorder.ps1
 
 程序使用单线程扫描循环控制录制状态，因此不会同时录制两个直播，也不会在录制过程中积压定时扫描任务。
 
-## 录制结果
+## 录制结果（Windows）
 
 默认输出文件名：
 
@@ -203,7 +341,7 @@ powershell -ExecutionPolicy Bypass -File .\stop-recorder.ps1
 
 录制完成后会使用 FFprobe 校验视频编码、音频编码、分辨率和帧率。校验成功后才删除中间音视频文件。
 
-## 音频注意事项
+## 音频注意事项（Windows）
 
 程序不要求连接物理音箱，但 Windows 必须存在有效的播放端点，例如：
 
@@ -231,7 +369,7 @@ powershell -ExecutionPolicy Bypass -File .\stop-recorder.ps1
 | `3` | 找不到钉钉、钉钉启动失败或钉钉自动化初始化失败 |
 | `4` | `target_groups` 中所有群聊均无法识别 |
 
-## 常见问题
+## 常见问题（Windows）
 
 ### 程序提示未找到 FFmpeg
 
@@ -279,10 +417,16 @@ ffprobe -version
 
 ## 测试
 
-运行行为测试：
+全量测试（Windows 与 Linux 通用，Windows 上仍用同一条命令验证回归）：
 
-```powershell
+```bash
 uv run pytest
 ```
 
-测试覆盖配置默认值、群聊优先级、录制互斥、目录创建、日志清理以及主要异常退出路径。
+Linux 额外说明：
+
+- `tests/test_linux_ocr_ui.py` 用 PIL + 本机 Noto CJK 字体现场渲染文字生成图片，不包含真实钉钉截图。
+- `tests/test_linux_recorder.py::test_lavfi_recording_produces_verified_mkv` 用 `lavfi` 合成画面与音频走完整 mux + `ffprobe` 校验，不需要图形会话。
+- `tests/test_linux_docs.py` 校验本文 Linux 配置键与 `config.py` 接受键一致、`.gitignore` 覆盖运行时产物、`--help` 含两种模式与退出口径。
+
+测试覆盖配置默认值、群聊优先级、录制互斥、目录创建、日志清理以及主要异常退出路径；Linux 侧另覆盖窗口层换算、扫描决策、人数已满跳过、概览窗关闭、回放补录去重与断点恢复。真实直播、人数已满现场、结束概览窗与整批补录需要用户在场，按 [docs/linux-smoke.md](docs/linux-smoke.md) 手工验证。

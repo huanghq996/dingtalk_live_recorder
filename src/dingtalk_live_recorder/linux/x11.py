@@ -218,12 +218,28 @@ def click(window: WindowInfo, x: int, y: int) -> None:
     _with_backend(operation)
 
 
-def scroll(window: WindowInfo, dx: int, dy: int) -> None:
-    """在窗口中心用滚轮按钮 4/5（垂直）与 6/7（水平）滚动。"""
+def scroll(
+    window: WindowInfo,
+    dx: int,
+    dy: int,
+    *,
+    at: tuple[int, int] | None = None,
+) -> None:
+    """用滚轮按钮 4/5（垂直）与 6/7（水平）滚动；``at`` 指定窗口内滚动位置。"""
     if dx == 0 and dy == 0:
         return
-    center_x = window.x + window.width // 2
-    center_y = window.y + window.height // 2
+    if at is None:
+        center_x = window.x + window.width // 2
+        center_y = window.y + window.height // 2
+    else:
+        local_x, local_y = at
+        if not 0 <= local_x < window.width or not 0 <= local_y < window.height:
+            raise ValueError(
+                f"滚动坐标超出窗口范围: ({local_x}, {local_y}) "
+                f"不在 {window.width}x{window.height} 内"
+            )
+        center_x = window.x + local_x
+        center_y = window.y + local_y
 
     def operation(backend: WindowBackend) -> None:
         backend.move_pointer(center_x, center_y)

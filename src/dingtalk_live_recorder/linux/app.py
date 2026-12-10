@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import logging
 import sys
 import time
@@ -34,6 +35,9 @@ EXIT_UNEXPECTED_ERROR = 1
 EXIT_CONFIGURATION_ERROR = 2
 EXIT_DINGTALK_WINDOW_ERROR = 3
 EXIT_GROUPS_UNRECOGNIZED = 4
+MODE_MONITOR = "monitor"
+MODE_BACKFILL = "backfill"
+MODES = frozenset({MODE_MONITOR, MODE_BACKFILL})
 
 
 def run_linux_monitor(
@@ -98,14 +102,48 @@ def _default_recorder_factory(
     return LinuxLiveRecorder(output_dir, video_encoder, audio_source)
 
 
+def _run_backfill(
+    config: AppConfig,
+    session: Any,
+    recorder: Any,
+    backfill_factory: Callable[..., Any] | None,
+) -> int:
+    from .backfill import BackfillPageError, ReplayBackfill
+    from .state import BackfillState
+
+    state = BackfillState(config.output_dir)
+    factory = backfill_factory or ReplayBackfill
+    backfill = factory(
+        session,
+        recorder,
+        state,
+        config.linux.replay,
+        config.output_dir,
+    )
+    try:
+        results = backfill.run()
+    except BackfillPageError as error:
+        LOGGER.error("回放补录页面错误，未处理任何条目: %s", error)
+        return EXIT_UNEXPECTED_ERROR
+    LOGGER.info("回放补录结束: 共处理 %d 条", len(results))
+    return 0
+
+
 def run_linux_application(
     config_path: Path = CONFIG_PATH,
     *,
+    mode: str = MODE_MONITOR,
     session_factory: Callable[[Any], Any] | None = None,
     recorder_factory: Callable[..., Any] | None = None,
+    backfill_factory: Callable[..., Any] | None = None,
 ) -> int:
+    if mode not in MODES:
+        print(f"启动失败: 未知模式 {mode!r}", file=sys.stderr)
+        return EXIT_CONFIGURATION_ERROR
     try:
         config = load_config(config_path)
+        if mode == MODE_BACKFILL and not config.linux.replay.enabled:
+            raise ConfigError("--backfill 需要启用 linux.replay 并配置 replay.group")
         create_runtime_directories(config.output_dir, config.log_dir)
     except (ConfigError, RuntimeDirectoryError) as error:
         print(f"启动失败: {error}", file=sys.stderr)
@@ -118,8 +156,9 @@ def run_linux_application(
         return EXIT_CONFIGURATION_ERROR
 
     LOGGER.info(
-        "服务启动: output_dir=%s, log_dir=%s, log_retention_days=%s, "
+        "服务启动: mode=%s, output_dir=%s, log_dir=%s, log_retention_days=%s, "
         "scan_interval_seconds=%s, display=%r, audio_source=%r",
+        mode,
         config.output_dir,
         config.log_dir,
         config.log_retention_days,
@@ -135,6 +174,8 @@ def run_linux_application(
             config.video_encoder,
             config.linux.audio_source,
         )
+        if mode == MODE_BACKFILL:
+            return _run_backfill(config, session, recorder, backfill_factory)
         run_linux_monitor(config, session, recorder)
     except (LinuxStartupError, x11.WindowNotFound):
         LOGGER.exception("钉钉窗口不可用")
@@ -157,5 +198,27 @@ def run_linux_application(
     return 0
 
 
-def main() -> None:
-    raise SystemExit(run_linux_application())
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="dingtalk-live-recorder",
+        description=(
+            "钉钉直播监控录制与回放补录（Linux 原生 X11/XWayland 实现）。"
+            "默认 monitor 模式：按 target_groups 优先级扫描并录制直播。"
+        ),
+        epilog=(
+            "模式：monitor（默认，监控群聊直播并录制）\n"
+            "      --backfill（历史回放批量补录，需要启用 linux.replay）\n"
+            "退出码：0 正常停止或 Ctrl+C；1 未预期运行错误；"
+            "2 配置或目录错误；3 钉钉窗口/OCR 初始化失败；"
+            "4 target_groups 中所有群聊均无法识别。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help="执行历史回放批量补录（需要启用 linux.replay）",
+    )
+    args = parser.parse_args(argv)
+    mode = MODE_BACKFILL if args.backfill else MODE_MONITOR
+    raise SystemExit(run_linux_application(mode=mode))

@@ -1,6 +1,6 @@
 # 06 Linux 文档、依赖说明与交付证据
 
-Status: pending
+Status: done
 Blocked by: 05
 
 ## What to build
@@ -14,13 +14,23 @@ Blocked by: 05
 
 ## 验收项
 
-- [ ] README 的 Linux 章节字段与 `config.py` 实际接受的键一一对应（测试或脚本比对配置键集合，缺一或多一都失败）。
-- [ ] README 明确写出 Windows 不受影响，并给出 Windows 侧仍可用 `uv run pytest` 的说明。
-- [ ] 已知限制一节逐条覆盖 spec「测试与证据」里的不可证明项，且没有把任何未复现场景写成通过。
-- [ ] `docs/linux-smoke.md` 的每条命令可直接复制执行，包含预期的成功/失败现象。
-- [ ] `.gitignore` 新增项覆盖状态文件与 `.part.mkv`，`git status` 在跑过一次假补录后仍干净。
-- [ ] `python -m dingtalk_live_recorder --help`（Linux）列出监控与补录两种模式及退出口径。
+- [x] README 的 Linux 章节字段与 `config.py` 实际接受的键一一对应（测试或脚本比对配置键集合，缺一或多一都失败）。
+- [x] README 明确写出 Windows 不受影响，并给出 Windows 侧仍可用 `uv run pytest` 的说明。
+- [x] 已知限制一节逐条覆盖 spec「测试与证据」里的不可证明项，且没有把任何未复现场景写成通过。
+- [x] `docs/linux-smoke.md` 的每条命令可直接复制执行，包含预期的成功/失败现象。
+- [x] `.gitignore` 新增项覆盖状态文件与 `.part.mkv`，`git status` 在跑过一次假补录后仍干净。
+- [x] `python -m dingtalk_live_recorder --help`（Linux）列出监控与补录两种模式及退出口径。
 
 ## 不做
 
 - 不改业务代码逻辑（只允许为了帮助文本/注释的最小改动）；不新增功能开关；不写不存在的验证结论。
+
+## 验证记录
+
+- `uv run pytest tests/test_linux_docs.py -q` → 7 passed（README 配置键与 `config.py` 的 `raw.get` 键集合逐层相等；`.gitignore` 覆盖状态文件、`.part.mkv` 及其 ffmpeg 日志；`--help` 含 monitor/backfill 与 0–4 退出码）。
+- `uv run pytest -q` → 118 passed, 2 skipped（skip 为 Windows 专用用例）。
+- `uv run python -m dingtalk_live_recorder --help` → 退出码 0，列出 monitor、`--backfill` 与退出口径。
+- `uv run python -m dingtalk_live_recorder --backfill`（replay 未启用）→ `启动失败: --backfill 需要启用 linux.replay 并配置 replay.group`，exit=2，未触碰窗口。
+- 假补录取证：在 `smoke-out/` 写 `.linux-backfill-state.json` 与两条 `.part.mkv*` 文件后 `git status --short` 未列出这些产物（仅列出本次改动文件）；目录已删除。
+- 只读 smoke 步骤 4/5 在本机执行：`list_dingtalk_windows()` 返回 `钉钉`(1022x640) 等窗口，`capture()` 返回 `(640, 1022, 3) uint8`。
+- 真实直播、人数已满、结束概览窗、整批补录未执行，只写入 `docs/linux-smoke.md` 的「需用户在场，未复现」步骤。

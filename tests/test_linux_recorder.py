@@ -208,6 +208,23 @@ def test_sigint_stop_verifies_and_drops_part_suffix(
     assert not list(tmp_path.glob("*.ffmpeg.log"))
 
 
+def test_output_stem_sets_replay_filename_and_sanitizes(
+    tmp_path: Path, window_stub, fake_popen, verified
+) -> None:
+    live_recorder = _make_recorder(tmp_path)
+
+    result = live_recorder.record(
+        WINDOW,
+        "公司群",
+        stop=lambda: True,
+        output_stem="群A_回放_第一集/非法",
+    )
+
+    assert result.name.startswith("群A_回放_第一集_非法_")
+    assert result.suffix == ".mkv"
+    assert not list(tmp_path.glob("*.part.mkv*"))
+
+
 def test_verification_failure_keeps_part_file(
     tmp_path: Path, window_stub, fake_popen, monkeypatch
 ) -> None:
